@@ -1,0 +1,372 @@
+import os
+import uuid
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+from aiohttp import FormData
+from aiohttp.test_utils import TestClient, TestServer
+
+from voice_note_intake.api import CONFIG_KEY, STORE_KEY, _upload, create_api
+from voice_note_intake.config import Config
+from voice_note_intake.spool import spool_stream
+from voice_note_intake import spool as spool_module
+from voice_note_intake.store import Job, JobStore
+
+
+@pytest.fixture
+def config(tmp_path: Path) -> Config:
+    base = Config.from_env()
+    return replace(base, state_dir=tmp_path / "state", archive_dir=tmp_path / "archive", vault_dir=tmp_path / "vault", max_upload_bytes=8)
+
+
+async def post_audio(client: TestClient, data: bytes, request_id: str | None = None, filename: str = "memo.m4a"):
+    form = FormData()
+    if request_id is not None:
+        form.add_field("request_id", request_id)
+    form.add_field("audio", data, filename=filename, content_type="audio/mp4")
+    return await client.post("/v1/voice-notes", data=form)
+
+
+@pytest.mark.asyncio
+async def test_upload_is_durable_before_202(config: Config):
+    store = JobStore(config.state_dir / "jobs.sqlite3")
+    async with TestClient(TestServer(create_api(config, store))) as client:
+        response = await post_audio(client, b"12345678")
+        assert response.status == 202
+        payload = await response.json()
+        assert "notification_nonce" not in payload
+        assert "notification_summary" not in payload
+        assert "note_sha256" not in payload
+        assert "note_path" in payload
+    job = store.get(payload["request_id"])
+    assert job is not None
+    assert Path(job.spool_path).read_bytes() == b"12345678"
+    assert job.sha256 == "ef797c8118f02dfb649607dd5d3f8c7623048c9c063d532cc95c5ed7a898a64f"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("value,status", [(b"", 400), (b"123456789", 413)])
+async def test_upload_rejects_empty_and_oversize(config: Config, value: bytes, status: int):
+    async with TestClient(TestServer(create_api(config, JobStore(config.state_dir / "jobs.sqlite3")))) as client:
+        response = await post_audio(client, value)
+        assert response.status == status
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "request_id",
+    [
+        "not-a-uuid",
+        "123E4567-E89B-12D3-A456-426614174000",
+        "123e4567-e89b-12d3-A456-426614174000",
+        "{123e4567-e89b-12d3-a456-426614174000}",
+    ],
+)
+async def test_upload_rejects_noncanonical_uuid(config: Config, request_id: str):
+    async with TestClient(TestServer(create_api(config, JobStore(config.state_dir / "jobs.sqlite3")))) as client:
+        response = await post_audio(client, b"abc", request_id)
+        assert response.status == 400
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field", ["request_id", "thread_id"])
+@pytest.mark.parametrize("padding", [" ", "\t", "\n"])
+async def test_upload_rejects_whitespace_around_uuid(config: Config, field: str, padding: str):
+    canonical = "123e4567-e89b-12d3-a456-426614174000"
+    form = FormData()
+    form.add_field(field, f"{padding}{canonical}{padding}")
+    form.add_field("audio", b"abc", filename="memo.m4a", content_type="audio/mp4")
+    async with TestClient(TestServer(create_api(config, JobStore(config.state_dir / "jobs.sqlite3")))) as client:
+        assert (await client.post("/v1/voice-notes", data=form)).status == 400
+
+
+@pytest.mark.asyncio
+async def test_upload_accepts_canonical_uuid(config: Config):
+    request_id = "123e4567-e89b-12d3-a456-426614174000"
+    thread_id = "123e4567-e89b-12d3-a456-426614174001"
+    form = FormData()
+    form.add_field("request_id", request_id)
+    form.add_field("thread_id", thread_id)
+    form.add_field("audio", b"abc", filename="memo.m4a", content_type="audio/mp4")
+    async with TestClient(TestServer(create_api(config, JobStore(config.state_dir / "jobs.sqlite3")))) as client:
+        response = await client.post("/v1/voice-notes", data=form)
+        assert response.status == 202
+        payload = await response.json()
+        assert payload["request_id"] == request_id
+        assert payload["thread_id"] == thread_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("thread_id", ["", "   "])
+async def test_upload_rejects_explicit_blank_thread_id(config: Config, thread_id: str):
+    form = FormData()
+    form.add_field("thread_id", thread_id)
+    form.add_field("audio", b"abc", filename="memo.m4a", content_type="audio/mp4")
+    async with TestClient(TestServer(create_api(config, JobStore(config.state_dir / "jobs.sqlite3")))) as client:
+        assert (await client.post("/v1/voice-notes", data=form)).status == 400
+
+
+@pytest.mark.asyncio
+async def test_upload_defaults_absent_thread_id_to_request_id(config: Config):
+    async with TestClient(TestServer(create_api(config, JobStore(config.state_dir / "jobs.sqlite3")))) as client:
+        response = await post_audio(client, b"abc")
+        payload = await response.json()
+    assert response.status == 202
+    assert payload["thread_id"] == payload["request_id"]
+
+
+@pytest.mark.asyncio
+async def test_filename_cannot_escape_spool(config: Config):
+    store = JobStore(config.state_dir / "jobs.sqlite3")
+    async with TestClient(TestServer(create_api(config, store))) as client:
+        response = await post_audio(client, b"abc", filename="../../owned")
+        job = store.get((await response.json())["request_id"])
+    assert Path(job.spool_path).parent == config.state_dir / "spool"
+    assert not (config.state_dir.parent / "owned").exists()
+
+
+@pytest.mark.asyncio
+async def test_retry_returns_existing_without_rewrite(config: Config):
+    request_id = str(uuid.uuid4())
+    store = JobStore(config.state_dir / "jobs.sqlite3")
+    async with TestClient(TestServer(create_api(config, store))) as client:
+        first = await post_audio(client, b"first", request_id)
+        job = store.get(request_id)
+        stat = os.stat(job.spool_path)
+        second = await post_audio(client, b"second", request_id)
+        assert first.status == second.status == 202
+        assert (await second.json())["idempotent"] is True
+    assert Path(job.spool_path).read_bytes() == b"first"
+    assert os.stat(job.spool_path).st_ino == stat.st_ino
+    assert len(store.list_jobs()) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("damage", ["missing", "corrupt"])
+async def test_retry_rejects_missing_or_corrupt_authoritative_spool(config: Config, damage: str):
+    request_id = str(uuid.uuid4())
+    store = JobStore(config.state_dir / "jobs.sqlite3")
+    async with TestClient(TestServer(create_api(config, store))) as client:
+        first = await post_audio(client, b"first", request_id)
+        spool = Path(store.get(request_id).spool_path)
+        if damage == "missing":
+            spool.unlink()
+        else:
+            spool.write_bytes(b"corrupt")
+
+        retry = await post_audio(client, b"first", request_id)
+
+    assert first.status == 202
+    assert retry.status == 409
+    assert len(store.list_jobs()) == 1
+    assert not spool.exists() if damage == "missing" else spool.read_bytes() == b"corrupt"
+
+
+@pytest.mark.asyncio
+async def test_concurrent_apps_same_id_keep_winning_row_and_spool_consistent(config: Config):
+    request_id = str(uuid.uuid4())
+    barrier = __import__("threading").Barrier(2)
+    calls = []
+
+    class ConcurrentStore(JobStore):
+        def install_spool_and_create(self, job, incoming, final):
+            calls.append(job.request_id)
+            barrier.wait(timeout=5)
+            return super().install_spool_and_create(job, incoming, final)
+
+    first_store = ConcurrentStore(config.state_dir / "jobs.sqlite3")
+    second_store = ConcurrentStore(config.state_dir / "jobs.sqlite3")
+    async with (
+        TestClient(TestServer(create_api(config, first_store))) as first_client,
+        TestClient(TestServer(create_api(config, second_store))) as second_client,
+    ):
+        responses = await __import__("asyncio").gather(
+            post_audio(first_client, b"first", request_id),
+            post_audio(second_client, b"other", request_id),
+        )
+        assert [response.status for response in responses] == [202, 202]
+
+    saved = JobStore(config.state_dir / "jobs.sqlite3").get(request_id)
+    final = Path(saved.spool_path).read_bytes()
+    assert len(first_store.list_jobs()) == 1
+    assert calls == [request_id, request_id]
+    assert saved.byte_count == len(final)
+    assert saved.sha256 == __import__("hashlib").sha256(final).hexdigest()
+    assert final in {b"first", b"other"}
+
+
+@pytest.mark.asyncio
+async def test_fields_may_follow_audio(config: Config):
+    request_id = str(uuid.uuid4())
+    store = JobStore(config.state_dir / "jobs.sqlite3")
+    form = FormData()
+    form.add_field("audio", b"abc", filename="memo.m4a", content_type="audio/mp4")
+    form.add_field("request_id", request_id)
+    async with TestClient(TestServer(create_api(config, store))) as client:
+        response = await client.post("/v1/voice-notes", data=form)
+        assert response.status == 202
+        assert (await response.json())["request_id"] == request_id
+    assert store.get(request_id) is not None
+
+
+@pytest.mark.asyncio
+async def test_job_lookup_validates_uuid(config: Config):
+    async with TestClient(TestServer(create_api(config, JobStore(config.state_dir / "jobs.sqlite3")))) as client:
+        assert (await client.get("/v1/jobs/nope")).status == 400
+        assert (await client.get(f"/v1/jobs/{uuid.uuid4()}")).status == 404
+
+
+@pytest.mark.asyncio
+async def test_recent_threads_groups_by_thread_and_honors_limit(config: Config):
+    store = JobStore(config.state_dir / "jobs.sqlite3")
+    first_thread = str(uuid.uuid4())
+    second_thread = str(uuid.uuid4())
+
+    def add(request_id: str, thread_id: str, created_at: str, summary: str):
+        store.create_or_get(Job(
+            request_id=request_id,
+            thread_id=thread_id,
+            sha256="a" * 64,
+            original_filename="memo.m4a",
+            stored_filename=f"{request_id}.audio",
+            content_type="audio/mp4",
+            byte_count=3,
+            spool_path=str(config.state_dir / "spool" / f"{request_id}.audio"),
+            status="completed",
+            created_at=created_at,
+            updated_at=created_at,
+            notification_summary=summary,
+        ))
+
+    add(str(uuid.uuid4()), first_thread, "2026-09-09T01:00:00+00:00", "older note")
+    add(str(uuid.uuid4()), second_thread, "2026-09-09T02:00:00+00:00", "other thread")
+    latest_request = str(uuid.uuid4())
+    add(latest_request, first_thread, "2026-09-09T03:00:00+00:00", "latest note")
+
+    async with TestClient(TestServer(create_api(config, store))) as client:
+        response = await client.get("/v1/threads?limit=1")
+        payload = await response.json()
+
+    assert response.status == 200
+    assert payload == {"threads": [{
+        "thread_id": first_thread,
+        "latest_request_id": latest_request,
+        "recording_count": 2,
+        "latest_status": "completed",
+        "updated_at": "2026-09-09T03:00:00+00:00",
+        "preview": "latest note",
+    }]}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit", ["nope", "0", "21"])
+async def test_recent_threads_rejects_invalid_limit(config: Config, limit: str):
+    async with TestClient(TestServer(create_api(config, JobStore(config.state_dir / "jobs.sqlite3")))) as client:
+        response = await client.get(f"/v1/threads?limit={limit}")
+    assert response.status == 400
+
+
+@pytest.mark.asyncio
+async def test_multipart_failure_after_audio_durably_removes_private_incoming_spool(
+    config: Config, monkeypatch
+):
+    class AudioPart:
+        name = "audio"
+        filename = "memo.m4a"
+        headers = {"Content-Type": "audio/mp4"}
+        sent = False
+
+        async def read_chunk(self, _size):
+            if self.sent:
+                return b""
+            self.sent = True
+            return b"voice"
+
+    class BrokenReader:
+        calls = 0
+
+        async def next(self):
+            self.calls += 1
+            if self.calls == 1:
+                return AudioPart()
+            raise RuntimeError("malformed later part")
+
+    class Request:
+        content_type = "multipart/form-data"
+        app = {CONFIG_KEY: config, STORE_KEY: JobStore(config.state_dir / "jobs.sqlite3")}
+
+        async def multipart(self):
+            return BrokenReader()
+
+    events = []
+    real_unlink = Path.unlink
+    real_sync = spool_module._fsync_directory
+
+    def unlink(path, *args, **kwargs):
+        if path.name.startswith(".incoming-"):
+            events.append("unlink")
+        return real_unlink(path, *args, **kwargs)
+
+    def sync(directory):
+        events.append("sync-present" if list(directory.glob(".incoming-*")) else "sync-absent")
+        real_sync(directory)
+
+    monkeypatch.setattr(Path, "unlink", unlink)
+    monkeypatch.setattr(spool_module, "_fsync_directory", sync)
+
+    with pytest.raises(RuntimeError, match="malformed later part"):
+        await _upload(Request())
+    assert list((config.state_dir / "spool").glob(".incoming-*")) == []
+    assert events == ["unlink", "sync-absent"]
+
+
+@pytest.mark.asyncio
+async def test_spool_removes_renamed_file_when_directory_fsync_fails(tmp_path: Path, monkeypatch):
+    async def chunks():
+        yield b"voice"
+
+    real_fsync = os.fsync
+    calls = 0
+
+    def fail_second_fsync(fd):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise OSError("directory fsync failed")
+        real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", fail_second_fsync)
+    with pytest.raises(OSError, match="directory fsync failed"):
+        await spool_stream(chunks(), tmp_path, "final.audio", 100)
+
+    assert not (tmp_path / "final.audio").exists()
+    assert calls == 3
+
+
+@pytest.mark.asyncio
+async def test_oversize_spool_durably_removes_temporary_file(tmp_path: Path, monkeypatch):
+    async def chunks():
+        yield b"too large"
+
+    events = []
+    real_unlink = os.unlink
+    real_fsync = os.fsync
+
+    def unlink(path, *args, **kwargs):
+        result = real_unlink(path, *args, **kwargs)
+        if str(path).startswith(".upload-"):
+            events.append("unlink")
+        return result
+
+    def fsync(fd):
+        if events:
+            events.append("sync-absent" if not list(tmp_path.glob(".upload-*")) else "sync-present")
+        real_fsync(fd)
+
+    monkeypatch.setattr(os, "unlink", unlink)
+    monkeypatch.setattr(os, "fsync", fsync)
+    with pytest.raises(spool_module.UploadTooLarge):
+        await spool_stream(chunks(), tmp_path, "final.audio", 1)
+
+    assert events == ["unlink", "sync-absent"]
