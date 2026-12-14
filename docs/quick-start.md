@@ -156,6 +156,14 @@ Default archive cap 5 GiB, `VOICE_ARCHIVE_MAX_BYTES=5368709120`. No age expiry. 
 
 Set the cap, monitor disk use, and back up state, archive, and vault separately. Checks and uploads use your selected vault. Git upload defaults off. Never use the source-repository remote.
 
+## Unit tests
+
+For development, from source root. Local substitutes and temporary directories only. Ignores `VOICE_*` settings in your shell.
+
+```sh
+uv run --python python3.13 pytest -q
+```
+
 ## Verify the installation
 
 [Installed-package test](../tests/check_installed_intake.py). HTTP upload to notes, with local ASR/LLM/notification substitutes.
