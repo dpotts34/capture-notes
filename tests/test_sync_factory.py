@@ -61,6 +61,7 @@ def test_default_factory_is_used_by_app_and_cli(tmp_path, monkeypatch):
         "vault": cfg.vault_dir, "state_dir": cfg.state_dir, "repo": cfg.vault_repo_dir,
         "remote": cfg.vault_remote, "branch": cfg.vault_branch,
         "ssh_key": cfg.vault_git_ssh_key,
+        "inbox": cfg.inbox, "threads": cfg.threads,
     }
 
     monkeypatch.setattr(Config, "from_env", classmethod(lambda cls: cfg))
@@ -76,6 +77,9 @@ def test_custom_factory_is_used_by_app_and_cli(tmp_path, monkeypatch):
     RecordedSync.calls.clear()
     app = create_app(cfg)
     assert isinstance(app[WORKER_KEY].syncer, RecordedSync)
+    assert set(app[WORKER_KEY].syncer.kwargs) == {
+        "vault", "state_dir", "repo", "remote", "branch", "ssh_key",
+    }
     monkeypatch.setattr(Config, "from_env", classmethod(lambda cls: cfg))
     monkeypatch.setattr(sys, "argv", ["voice-note-vault-sync"])
     vault_sync.main()

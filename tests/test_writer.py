@@ -17,9 +17,15 @@ from voice_note_intake.writer import InboxWriter, UnsafeWrite
 
 def job(request_id=None):
     return Job(
-        request_id=request_id or str(uuid.uuid4()), thread_id=str(uuid.uuid4()), sha256="a" * 64,
-        original_filename="../../memo.m4a", stored_filename="safe.audio", content_type="audio/mp4",
-        byte_count=42, spool_path="/state/spool/safe.audio", archive_path="2026/recording.audio",
+        request_id=request_id or str(uuid.uuid4()),
+        thread_id=str(uuid.uuid4()),
+        sha256="a" * 64,
+        original_filename="../../memo.m4a",
+        stored_filename="safe.audio",
+        content_type="audio/mp4",
+        byte_count=42,
+        spool_path="/state/spool/safe.audio",
+        archive_path="2026/recording.audio",
     )
 
 
@@ -29,10 +35,28 @@ def config(tmp_path):
     return replace(Config.from_env(), vault_dir=vault, inbox=Path("Voice Inbox"))
 
 
+def test_writer_uses_configured_capture_folders(tmp_path: Path):
+    configured = replace(
+        config(tmp_path), inbox=Path("Captures"), threads=Path("Threads")
+    )
+    item = job()
+    writer = InboxWriter(configured)
+    note_path = writer.write(item, NoteAction("Title", "Body", (), "Summary"))
+    note = (configured.vault_dir / note_path).read_text()
+    assert note_path == Path("Captures/Title.md")
+    assert f'thread: "[[Threads/{item.thread_id}|Voice thread]]"' in note
+    index = (configured.vault_dir / "Threads" / f"{item.thread_id}.md").read_text()
+    assert "[[Captures/Title]]" in index
+
+
 def test_writer_creates_safe_vault_relative_markdown(tmp_path: Path):
     item = job()
-    action = NoteAction("../../ Café: Plan!", "Body text", ("work", "next"), "Short summary")
-    relative = InboxWriter(config(tmp_path)).write(item, action, now=datetime(2026, 9, 3, tzinfo=UTC))
+    action = NoteAction(
+        "../../ Café: Plan!", "Body text", ("work", "next"), "Short summary"
+    )
+    relative = InboxWriter(config(tmp_path)).write(
+        item, action, now=datetime(2026, 9, 3, tzinfo=UTC)
+    )
     assert relative.parts[0] == "Voice Inbox"
     assert relative.name == "Café- Plan!.md"
     target = config(tmp_path).vault_dir / relative
@@ -40,6 +64,7 @@ def test_writer_creates_safe_vault_relative_markdown(tmp_path: Path):
     assert f'request_id: "{item.request_id}"' in text
     assert f'thread_id: "{item.thread_id}"' in text
     assert f'thread: "[[Voice Threads/{item.thread_id}|Voice thread]]"' in text
+    assert "form: voice" in text
     assert 'source_filename: "memo.m4a"' in text
     assert 'source_sha256: "' + "a" * 64 + '"' in text
     assert "# ../../ Café: Plan!" in text and "Body text" in text
@@ -50,7 +75,9 @@ def test_writer_creates_chronological_thread_index(tmp_path: Path):
     writer = InboxWriter(configured)
     thread_id = str(uuid.uuid4())
     later = replace(job(), thread_id=thread_id, created_at="2026-09-03T11:00:00+00:00")
-    earlier = replace(job(), thread_id=thread_id, created_at="2026-09-03T10:00:00+00:00")
+    earlier = replace(
+        job(), thread_id=thread_id, created_at="2026-09-03T10:00:00+00:00"
+    )
 
     writer.write(later, NoteAction("Later", "Body", (), "Later summary"))
     writer.write(earlier, NoteAction("Earlier", "Body", (), "Earlier summary"))
@@ -72,14 +99,21 @@ def test_writer_returns_hash_of_verified_installed_bytes(tmp_path: Path):
     writer = InboxWriter(config(tmp_path))
 
     relative, digest = writer.write_verified(
-        item, NoteAction("Title", "Body", (), "Summary"), now=datetime(2026, 9, 3, tzinfo=UTC)
+        item,
+        NoteAction("Title", "Body", (), "Summary"),
+        now=datetime(2026, 9, 3, tzinfo=UTC),
     )
 
-    assert digest == hashlib.sha256((writer.config.vault_dir / relative).read_bytes()).hexdigest()
+    assert (
+        digest
+        == hashlib.sha256((writer.config.vault_dir / relative).read_bytes()).hexdigest()
+    )
 
 
 @pytest.mark.parametrize("operation", ["new", "idempotent", "recovery"])
-def test_writer_rejects_name_swap_at_final_file_validation(tmp_path: Path, monkeypatch, operation: str):
+def test_writer_rejects_name_swap_at_final_file_validation(
+    tmp_path: Path, monkeypatch, operation: str
+):
     item = job()
     writer = InboxWriter(config(tmp_path))
     action = NoteAction("Title", "Body", (), "Summary")
@@ -93,7 +127,9 @@ def test_writer_rejects_name_swap_at_final_file_validation(tmp_path: Path, monke
     def swap_then_validate(directory_fd, name, file_fd):
         replacement = writer.config.vault_dir / writer.config.inbox / ".replacement"
         replacement.write_bytes(b"different bytes")
-        os.replace(replacement.name, name, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
+        os.replace(
+            replacement.name, name, src_dir_fd=directory_fd, dst_dir_fd=directory_fd
+        )
         return real_same_file(directory_fd, name, file_fd)
 
     monkeypatch.setattr(writer, "_same_file", swap_then_validate)
@@ -119,23 +155,34 @@ def test_writer_verifies_persisted_note_path_and_request_identity(tmp_path: Path
     item = job()
     writer = InboxWriter(config(tmp_path))
     relative, digest = writer.write_verified(
-        item, NoteAction("Title", "Body", (), "Summary"), now=datetime(2026, 9, 3, tzinfo=UTC)
+        item,
+        NoteAction("Title", "Body", (), "Summary"),
+        now=datetime(2026, 9, 3, tzinfo=UTC),
     )
 
-    assert writer.verify_existing(replace(item, note_path=relative.as_posix(), note_sha256=digest)) == relative
+    assert (
+        writer.verify_existing(
+            replace(item, note_path=relative.as_posix(), note_sha256=digest)
+        )
+        == relative
+    )
 
 
 def test_writer_rejects_appended_tamper_despite_matching_request_header(tmp_path: Path):
     item = job()
     writer = InboxWriter(config(tmp_path))
     relative, digest = writer.write_verified(
-        item, NoteAction("Title", "Body", (), "Summary"), now=datetime(2026, 9, 3, tzinfo=UTC)
+        item,
+        NoteAction("Title", "Body", (), "Summary"),
+        now=datetime(2026, 9, 3, tzinfo=UTC),
     )
     with (writer.config.vault_dir / relative).open("ab") as note:
         note.write(b"EXTERNAL TAMPER")
 
     with pytest.raises(OSError, match="integrity conflict"):
-        writer.verify_existing(replace(item, note_path=relative.as_posix(), note_sha256=digest))
+        writer.verify_existing(
+            replace(item, note_path=relative.as_posix(), note_sha256=digest)
+        )
 
 
 def test_writer_does_not_accept_matching_note_through_symlink(tmp_path: Path):
@@ -157,7 +204,9 @@ def test_writer_does_not_accept_matching_note_through_symlink(tmp_path: Path):
     assert recovered_note.read_bytes() == outside.read_bytes()
 
 
-def test_writer_fails_closed_if_inbox_is_swapped_during_write(tmp_path: Path, monkeypatch):
+def test_writer_fails_closed_if_inbox_is_swapped_during_write(
+    tmp_path: Path, monkeypatch
+):
     configured = config(tmp_path)
     writer = InboxWriter(configured)
     inbox = configured.vault_dir / "Voice Inbox"
@@ -216,7 +265,11 @@ def test_concurrent_writers_install_exactly_one_verified_note(tmp_path: Path):
 
     notes = list((config(tmp_path).vault_dir / "Voice Inbox").glob("*.md"))
     assert len(set(paths)) == len(notes) == 1
-    assert notes[0].read_text(encoding="utf-8").startswith(f'---\nrequest_id: "{item.request_id}"\n')
+    assert (
+        notes[0]
+        .read_text(encoding="utf-8")
+        .startswith(f'---\nrequest_id: "{item.request_id}"\n')
+    )
 
 
 def test_body_mentioning_another_request_does_not_suppress_its_note(tmp_path: Path):
@@ -224,12 +277,19 @@ def test_body_mentioning_another_request_does_not_suppress_its_note(tmp_path: Pa
     writer = InboxWriter(config(tmp_path))
     writer.write(
         first,
-        NoteAction("First", f'A quoted identifier: request_id: "{second.request_id}"', (), "Summary"),
+        NoteAction(
+            "First",
+            f'A quoted identifier: request_id: "{second.request_id}"',
+            (),
+            "Summary",
+        ),
         now=datetime(2026, 9, 3, tzinfo=UTC),
     )
 
     second_path = writer.write(
-        second, NoteAction("Second", "Own body", (), "Summary"), now=datetime(2026, 9, 3, tzinfo=UTC)
+        second,
+        NoteAction("Second", "Own body", (), "Summary"),
+        now=datetime(2026, 9, 3, tzinfo=UTC),
     )
 
     assert second_path.name == "Second.md"
@@ -246,7 +306,10 @@ def test_writer_handles_collision_without_overwrite(tmp_path: Path):
     base.write_text("unrelated")
     relative = writer.write(item, action, now=datetime(2026, 9, 3, tzinfo=UTC))
     assert relative.name == "Title (2).md"
-    assert writer.write(job(), action, now=datetime(2026, 9, 3, tzinfo=UTC)).name == "Title (3).md"
+    assert (
+        writer.write(job(), action, now=datetime(2026, 9, 3, tzinfo=UTC)).name
+        == "Title (3).md"
+    )
     assert base.read_text() == "unrelated"
 
 
@@ -261,7 +324,9 @@ def test_writer_skips_fifo_without_waiting_for_writer(tmp_path: Path):
 
     def write_note():
         try:
-            result.append(writer.write(job(), NoteAction("Title", "Body", (), "Summary")))
+            result.append(
+                writer.write(job(), NoteAction("Title", "Body", (), "Summary"))
+            )
         finally:
             finished.set()
 
@@ -286,8 +351,10 @@ def test_writer_skips_fifo_without_waiting_for_writer(tmp_path: Path):
             os.close(directory_fd)
 
 
-@pytest.mark.parametrize("inbox", [Path("../outside"), Path("Other Inbox")])
-def test_writer_rejects_unsafe_config_even_if_constructed_directly(tmp_path: Path, inbox: Path):
+@pytest.mark.parametrize("inbox", [Path("../outside"), Path("Nested/Inbox")])
+def test_writer_rejects_unsafe_config_even_if_constructed_directly(
+    tmp_path: Path, inbox: Path
+):
     bad = replace(config(tmp_path), inbox=inbox)
     with pytest.raises(UnsafeWrite):
         InboxWriter(bad).write(job(), NoteAction("T", "B", (), "S"))
@@ -319,12 +386,18 @@ def test_writer_failure_unlinks_temp_before_directory_sync(tmp_path: Path, monke
 
     def fsync(fd):
         if stat.S_ISDIR(os.fstat(fd).st_mode):
-            events.append("sync-absent" if not list(inbox.glob(".note-*")) else "sync-present")
+            events.append(
+                "sync-absent" if not list(inbox.glob(".note-*")) else "sync-present"
+            )
         return real_fsync(fd)
 
     monkeypatch.setattr(os, "unlink", unlink)
     monkeypatch.setattr(os, "fsync", fsync)
-    monkeypatch.setattr(os, "link", lambda *_args, **_kwargs: (_ for _ in ()).throw(OSError("link failed")))
+    monkeypatch.setattr(
+        os,
+        "link",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(OSError("link failed")),
+    )
     with pytest.raises(OSError, match="link failed"):
         writer.write(job(), NoteAction("T", "B", (), "S"))
 

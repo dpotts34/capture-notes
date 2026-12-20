@@ -1,0 +1,13 @@
+{
+  "name": "Capture",
+  "short_name": "Capture",
+  "description": "Keep a thought in your notes",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#f5f7f4",
+  "theme_color": "#253c35",
+  "icons": [
+    { "src": "./capture-icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable" }
+  ]
+}

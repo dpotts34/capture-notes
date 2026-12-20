@@ -1411,7 +1411,7 @@ def check_real(executable: Path, root: Path, audio_path: Path, words: list[str],
     if "site-packages" not in installed["module"] or installed["version"] != "0.1.0":
         fixture.close()
         raise RuntimeError("real run did not import installed distribution")
-    mark("clean installed distribution imports from external environment, no source/Hermes path")
+    mark("clean installed distribution imports from external environment, no source path")
     service_port = allocate_port()
     log = (root / "service.log").open("wb")
     service = subprocess.Popen([str(executable), "--host", "127.0.0.1", "--port", str(service_port)],

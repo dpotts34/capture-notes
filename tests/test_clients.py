@@ -475,3 +475,115 @@ async def test_ntfy_requires_exact_cached_title_and_message(base_config, field, 
 
     assert event_id == "real-id"
     assert posts == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://localhost/admin",
+        "http://LOCALHOST./admin",
+        "http://app.localhost:8080/",
+        "http://127.0.0.1:8791/health",
+        "http://127.1/",
+        "http://2130706433/",
+        "http://0x7f.0.0.1/",
+        "http://0.0.0.0/",
+        "http://10.1.2.3/",  # publish-app: allow (internal-address refusal fixture)
+        "http://172.16.0.9/",  # publish-app: allow (internal-address refusal fixture)
+        "http://192.168.1.10/",  # publish-app: allow (internal-address refusal fixture)
+        "http://169.254.169.254/latest/meta-data/",
+        "http://[::1]/",
+        "http://[::]/",
+        "http://[fd00::1]/",
+        "http://[fe80::1%25eth0]/",
+        "http://[::ffff:127.0.0.1]/",
+        "http://user@127.0.0.1/",
+    ],
+)
+async def test_fetch_page_refuses_internal_hosts_without_calling_service(
+    base_config, url: str
+):
+    calls = []
+
+    async def scrape(request):
+        calls.append(await request.json())
+        return web.json_response({"data": {"markdown": "secret"}})
+
+    app = web.Application()
+    app.router.add_post("/v2/scrape", scrape)
+    async with TestServer(app) as server:
+        config = replace(base_config, page_fetch_url=str(server.make_url("")))
+        async with ExternalClients(config) as clients:
+            with pytest.raises(ValueError, match="page fetch refused"):
+                await clients.fetch_page(url)
+    assert calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://example.invalid/page",
+        "http://93.184.216.34/",
+        "https://[2606:4700:4700::1111]/x",
+        "https://localhost.example.invalid/",
+    ],
+)
+async def test_fetch_page_forwards_public_hosts(base_config, url: str):
+    calls = []
+
+    async def scrape(request):
+        calls.append((await request.json())["url"])
+        return web.json_response({"data": {"markdown": "# Page"}})
+
+    app = web.Application()
+    app.router.add_post("/v2/scrape", scrape)
+    async with TestServer(app) as server:
+        config = replace(base_config, page_fetch_url=str(server.make_url("")))
+        async with ExternalClients(config) as clients:
+            assert await clients.fetch_page(url) == ("# Page", url)
+    assert calls == [url]
+
+
+@pytest.mark.asyncio
+async def test_forwarded_source_link_escapes_title_and_url(base_config, monkeypatch):
+    async with ExternalClients(base_config) as clients:
+
+        async def completion(url, model, messages, timeout, schema):
+            return '{"title":"T","body":"B","tags":[],"summary":"S"}'
+
+        monkeypatch.setattr(clients, "_completion", completion)
+        action = await clients.format_forwarded(
+            None,
+            "page text",
+            [],
+            source_url="https://example.invalid/a_(b)",
+            source_title="Tips [and] tricks",
+        )
+    assert "[Tips [and\\] tricks](https://example.invalid/a_(b%29)" in action.body
+
+
+@pytest.mark.asyncio
+async def test_voice_cleanup_and_formatting_share_one_cleanup_pass(base_config):
+    contents = []
+
+    async def llm(request):
+        payload = await request.json()
+        contents.append(payload["messages"][-1]["content"])
+        if "response_format" in payload:
+            body = '{"title":"T","body":"B","tags":[],"summary":"S"}'
+        else:
+            body = "Cleaned transcript."
+        return web.json_response({"choices": [{"message": {"content": body}}]})
+
+    app = web.Application()
+    app.router.add_post("/llm", llm)
+    async with TestServer(app) as server:
+        config = replace(base_config, llm_url=str(server.make_url("/llm")))
+        async with ExternalClients(config) as clients:
+            action = await clients.format_note("um raw transcript")
+    assert len(contents) == 2
+    assert "um raw transcript" in contents[0]
+    assert "Cleaned transcript." in contents[1]
+    assert action.body.endswith("# Transcript\n\nCleaned transcript.")

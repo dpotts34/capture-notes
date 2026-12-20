@@ -8,10 +8,19 @@ from collections.abc import AsyncIterator
 from aiohttp import web
 
 from .api import CONFIG_KEY, STORE_KEY, WAKE_KEY, create_api
+from .capture_app import add_capture_routes
 from .clients import ExternalClients
 from .config import Config
 from .store import JobStore
 from .mounts import archive_available
+from .proposal_api import add_proposal_routes
+from .proposal_runs import ProposalNoteIndex, ProposalRunner
+from .proposals import (
+    ProposalScheduler,
+    ProposalService,
+    create_proposer,
+    create_runner,
+)
 from .spool import open_private_directory, private_directory_available
 from .worker import Worker
 from .writer import InboxWriter
@@ -19,6 +28,7 @@ from .vault_sync import create_vault_sync
 
 CLIENTS_KEY = web.AppKey("clients", ExternalClients)
 WORKER_KEY = web.AppKey("worker", Worker)
+PROPOSAL_SCHEDULER_KEY = web.AppKey("proposal_scheduler", ProposalScheduler)
 
 
 def _path_available(path) -> bool:
@@ -28,7 +38,9 @@ def _path_available(path) -> bool:
 async def _health(request: web.Request) -> web.Response:
     config = request.app[CONFIG_KEY]
     database_ok = request.app[STORE_KEY].is_operable()
-    archive_ok, archive_details = archive_available(config.archive_dir, config.require_nfs_mount)
+    archive_ok, archive_details = archive_available(
+        config.archive_dir, config.require_nfs_mount
+    )
     try:
         inbox = InboxWriter(config)._inbox()
         inbox_ok = _path_available(inbox)
@@ -43,12 +55,20 @@ async def _health(request: web.Request) -> web.Response:
         "spool": {"usable": private_directory_available(config.state_dir / "spool")},
         "archive": archive_details,
         "vault": {"usable": _path_available(config.vault_dir)},
-        "inbox": {"usable": inbox_ok, "path": config.inbox.as_posix(), "error": inbox_error},
+        "inbox": {
+            "usable": inbox_ok,
+            "path": config.inbox.as_posix(),
+            "error": inbox_error,
+        },
     }
     ready = (
-        paths["state"]["usable"] and paths["spool"]["usable"]
-        and archive_ok and paths["vault"]["usable"]
-        and inbox_ok and database_ok and worker_alive
+        paths["state"]["usable"]
+        and paths["spool"]["usable"]
+        and archive_ok
+        and paths["vault"]["usable"]
+        and inbox_ok
+        and database_ok
+        and worker_alive
     )
     return web.json_response(
         {
@@ -59,7 +79,10 @@ async def _health(request: web.Request) -> web.Response:
             "dependencies": {
                 "asr": {"configured": bool(config.asr_url), "reachable": "not_probed"},
                 "llm": {"configured": bool(config.llm_url), "reachable": "not_probed"},
-                "ntfy": {"configured": bool(config.ntfy_url), "reachable": "not_probed"},
+                "ntfy": {
+                    "configured": bool(config.ntfy_url),
+                    "reachable": "not_probed",
+                },
             },
         },
         status=200 if ready else 503,
@@ -69,34 +92,83 @@ async def _health(request: web.Request) -> web.Response:
 async def _lifecycle(app: web.Application) -> AsyncIterator[None]:
     clients = app[CLIENTS_KEY]
     worker = app[WORKER_KEY]
+    scheduler = app[PROPOSAL_SCHEDULER_KEY]
     await clients.__aenter__()
     worker._task = asyncio.create_task(worker.run(), name="voice-note-worker")
+    scheduler_task = None
+    if worker.proposal_service.proposer is not None:
+        scheduler_task = asyncio.create_task(scheduler.run(), name="proposal-scheduler")
+        scheduler.wake()
     worker.wake()
     try:
         yield
     finally:
         worker.stop()
+        if scheduler_task is not None:
+            scheduler.stop()
+            scheduler_task.cancel()
         worker._task.cancel()
         try:
             try:
                 await worker._task
             except asyncio.CancelledError:
                 pass
+            if scheduler_task is not None:
+                try:
+                    await scheduler_task
+                except asyncio.CancelledError:
+                    pass
         finally:
             await clients.close()
 
 
-def create_app(config: Config | None = None) -> web.Application:
+def create_app(
+    config: Config | None = None,
+    *,
+    clock=None,
+) -> web.Application:
     config = config or Config.from_env()
     syncer = create_vault_sync(config)
-    for path, label in ((config.state_dir, "state"), (config.state_dir / "spool", "spool")):
+    proposer = create_proposer(config)
+    for path, label in (
+        (config.state_dir, "state"),
+        (config.state_dir / "spool", "spool"),
+    ):
         os.close(open_private_directory(path, create=True, label=label))
     store = JobStore(config.state_dir / "jobs.sqlite3")
     app = create_api(config, store)
+    add_capture_routes(app, config)
     clients = ExternalClients(config)
-    worker = Worker(config, store, clients, InboxWriter(config), syncer)
+    runner = create_runner(config) if proposer is not None else None
+    note_index = ProposalNoteIndex(config, store, InboxWriter(config), syncer)
+    proposal_service = ProposalService(config, store, clients, proposer, clock=clock)
+    proposal_service.note_index = note_index
+    run_service = ProposalRunner(config, store, clients, runner, note_index)
+    scheduler = ProposalScheduler(
+        config, store, clients, clock=clock, run_service=run_service
+    )
+    if proposer is not None:
+        add_proposal_routes(
+            app,
+            config,
+            store,
+            clients,
+            proposal_service,
+            scheduler.clock,
+            scheduler.wake,
+            run_service=run_service,
+        )
+    worker = Worker(
+        config,
+        store,
+        clients,
+        InboxWriter(config),
+        syncer,
+        proposal_service=proposal_service,
+    )
     app[CLIENTS_KEY] = clients
     app[WORKER_KEY] = worker
+    app[PROPOSAL_SCHEDULER_KEY] = scheduler
     app[WAKE_KEY] = worker.wake
     app.router.add_get("/health", _health)
     app.cleanup_ctx.append(_lifecycle)
@@ -112,7 +184,11 @@ def main() -> None:
         config = Config.from_env()
     except ValueError as error:
         parser.error(str(error))
-    web.run_app(create_app(config), host=args.host or config.bind_host, port=args.port or config.bind_port)
+    web.run_app(
+        create_app(config),
+        host=args.host or config.bind_host,
+        port=args.port or config.bind_port,
+    )
 
 
 if __name__ == "__main__":

@@ -17,10 +17,21 @@ from voice_note_intake.store import Job, JobStore
 @pytest.fixture
 def config(tmp_path: Path) -> Config:
     base = Config.from_env()
-    return replace(base, state_dir=tmp_path / "state", archive_dir=tmp_path / "archive", vault_dir=tmp_path / "vault", max_upload_bytes=8)
+    return replace(
+        base,
+        state_dir=tmp_path / "state",
+        archive_dir=tmp_path / "archive",
+        vault_dir=tmp_path / "vault",
+        max_upload_bytes=8,
+    )
 
 
-async def post_audio(client: TestClient, data: bytes, request_id: str | None = None, filename: str = "memo.m4a"):
+async def post_audio(
+    client: TestClient,
+    data: bytes,
+    request_id: str | None = None,
+    filename: str = "memo.m4a",
+):
     form = FormData()
     if request_id is not None:
         form.add_field("request_id", request_id)
@@ -42,13 +53,48 @@ async def test_upload_is_durable_before_202(config: Config):
     job = store.get(payload["request_id"])
     assert job is not None
     assert Path(job.spool_path).read_bytes() == b"12345678"
-    assert job.sha256 == "ef797c8118f02dfb649607dd5d3f8c7623048c9c063d532cc95c5ed7a898a64f"
+    assert (
+        job.sha256 == "ef797c8118f02dfb649607dd5d3f8c7623048c9c063d532cc95c5ed7a898a64f"
+    )
+
+
+@pytest.mark.asyncio
+async def test_forward_rejects_both_typed_and_spoken_comments(config: Config):
+    store = JobStore(config.state_dir / "jobs.sqlite3")
+    form = FormData()
+    form.add_field("forwarded_text", b"shared", filename="forwarded.txt")
+    form.add_field("comment", b"typed comment", filename="comment.txt")
+    form.add_field("comment_audio", b"audio", filename="comment.wav")
+    async with TestClient(TestServer(create_api(config, store))) as client:
+        response = await client.post("/v1/voice-notes", data=form)
+    assert response.status == 400
+    assert store.list_jobs() == []
+
+
+@pytest.mark.asyncio
+async def test_forward_text_limit_rejects_without_storing(config: Config):
+    config = replace(config, max_text_bytes=5)
+    store = JobStore(config.state_dir / "jobs.sqlite3")
+    form = FormData()
+    form.add_field("forwarded_text", b"four", filename="forwarded.txt")
+    form.add_field("comment", b"xy", filename="comment.txt")
+    async with TestClient(TestServer(create_api(config, store))) as client:
+        response = await client.post("/v1/voice-notes", data=form)
+        message = await response.text()
+    assert response.status == 413
+    assert "VOICE_MAX_TEXT_BYTES" in message
+    assert "5-byte" in message
+    assert store.list_jobs() == []
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("value,status", [(b"", 400), (b"123456789", 413)])
-async def test_upload_rejects_empty_and_oversize(config: Config, value: bytes, status: int):
-    async with TestClient(TestServer(create_api(config, JobStore(config.state_dir / "jobs.sqlite3")))) as client:
+async def test_upload_rejects_empty_and_oversize(
+    config: Config, value: bytes, status: int
+):
+    async with TestClient(
+        TestServer(create_api(config, JobStore(config.state_dir / "jobs.sqlite3")))
+    ) as client:
         response = await post_audio(client, value)
         assert response.status == status
 
@@ -64,7 +110,9 @@ async def test_upload_rejects_empty_and_oversize(config: Config, value: bytes, s
     ],
 )
 async def test_upload_rejects_noncanonical_uuid(config: Config, request_id: str):
-    async with TestClient(TestServer(create_api(config, JobStore(config.state_dir / "jobs.sqlite3")))) as client:
+    async with TestClient(
+        TestServer(create_api(config, JobStore(config.state_dir / "jobs.sqlite3")))
+    ) as client:
         response = await post_audio(client, b"abc", request_id)
         assert response.status == 400
 
@@ -72,12 +120,16 @@ async def test_upload_rejects_noncanonical_uuid(config: Config, request_id: str)
 @pytest.mark.asyncio
 @pytest.mark.parametrize("field", ["request_id", "thread_id"])
 @pytest.mark.parametrize("padding", [" ", "\t", "\n"])
-async def test_upload_rejects_whitespace_around_uuid(config: Config, field: str, padding: str):
+async def test_upload_rejects_whitespace_around_uuid(
+    config: Config, field: str, padding: str
+):
     canonical = "123e4567-e89b-12d3-a456-426614174000"
     form = FormData()
     form.add_field(field, f"{padding}{canonical}{padding}")
     form.add_field("audio", b"abc", filename="memo.m4a", content_type="audio/mp4")
-    async with TestClient(TestServer(create_api(config, JobStore(config.state_dir / "jobs.sqlite3")))) as client:
+    async with TestClient(
+        TestServer(create_api(config, JobStore(config.state_dir / "jobs.sqlite3")))
+    ) as client:
         assert (await client.post("/v1/voice-notes", data=form)).status == 400
 
 
@@ -89,12 +141,15 @@ async def test_upload_accepts_canonical_uuid(config: Config):
     form.add_field("request_id", request_id)
     form.add_field("thread_id", thread_id)
     form.add_field("audio", b"abc", filename="memo.m4a", content_type="audio/mp4")
-    async with TestClient(TestServer(create_api(config, JobStore(config.state_dir / "jobs.sqlite3")))) as client:
+    async with TestClient(
+        TestServer(create_api(config, JobStore(config.state_dir / "jobs.sqlite3")))
+    ) as client:
         response = await client.post("/v1/voice-notes", data=form)
         assert response.status == 202
         payload = await response.json()
         assert payload["request_id"] == request_id
         assert payload["thread_id"] == thread_id
+        assert payload["form"] == "voice"
 
 
 @pytest.mark.asyncio
@@ -103,13 +158,17 @@ async def test_upload_rejects_explicit_blank_thread_id(config: Config, thread_id
     form = FormData()
     form.add_field("thread_id", thread_id)
     form.add_field("audio", b"abc", filename="memo.m4a", content_type="audio/mp4")
-    async with TestClient(TestServer(create_api(config, JobStore(config.state_dir / "jobs.sqlite3")))) as client:
+    async with TestClient(
+        TestServer(create_api(config, JobStore(config.state_dir / "jobs.sqlite3")))
+    ) as client:
         assert (await client.post("/v1/voice-notes", data=form)).status == 400
 
 
 @pytest.mark.asyncio
 async def test_upload_defaults_absent_thread_id_to_request_id(config: Config):
-    async with TestClient(TestServer(create_api(config, JobStore(config.state_dir / "jobs.sqlite3")))) as client:
+    async with TestClient(
+        TestServer(create_api(config, JobStore(config.state_dir / "jobs.sqlite3")))
+    ) as client:
         response = await post_audio(client, b"abc")
         payload = await response.json()
     assert response.status == 202
@@ -144,7 +203,9 @@ async def test_retry_returns_existing_without_rewrite(config: Config):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("damage", ["missing", "corrupt"])
-async def test_retry_rejects_missing_or_corrupt_authoritative_spool(config: Config, damage: str):
+async def test_retry_rejects_missing_or_corrupt_authoritative_spool(
+    config: Config, damage: str
+):
     request_id = str(uuid.uuid4())
     store = JobStore(config.state_dir / "jobs.sqlite3")
     async with TestClient(TestServer(create_api(config, store))) as client:
@@ -160,11 +221,15 @@ async def test_retry_rejects_missing_or_corrupt_authoritative_spool(config: Conf
     assert first.status == 202
     assert retry.status == 409
     assert len(store.list_jobs()) == 1
-    assert not spool.exists() if damage == "missing" else spool.read_bytes() == b"corrupt"
+    assert (
+        not spool.exists() if damage == "missing" else spool.read_bytes() == b"corrupt"
+    )
 
 
 @pytest.mark.asyncio
-async def test_concurrent_apps_same_id_keep_winning_row_and_spool_consistent(config: Config):
+async def test_concurrent_apps_same_id_keep_winning_row_and_spool_consistent(
+    config: Config,
+):
     request_id = str(uuid.uuid4())
     barrier = __import__("threading").Barrier(2)
     calls = []
@@ -212,7 +277,9 @@ async def test_fields_may_follow_audio(config: Config):
 
 @pytest.mark.asyncio
 async def test_job_lookup_validates_uuid(config: Config):
-    async with TestClient(TestServer(create_api(config, JobStore(config.state_dir / "jobs.sqlite3")))) as client:
+    async with TestClient(
+        TestServer(create_api(config, JobStore(config.state_dir / "jobs.sqlite3")))
+    ) as client:
         assert (await client.get("/v1/jobs/nope")).status == 400
         assert (await client.get(f"/v1/jobs/{uuid.uuid4()}")).status == 404
 
@@ -224,20 +291,22 @@ async def test_recent_threads_groups_by_thread_and_honors_limit(config: Config):
     second_thread = str(uuid.uuid4())
 
     def add(request_id: str, thread_id: str, created_at: str, summary: str):
-        store.create_or_get(Job(
-            request_id=request_id,
-            thread_id=thread_id,
-            sha256="a" * 64,
-            original_filename="memo.m4a",
-            stored_filename=f"{request_id}.audio",
-            content_type="audio/mp4",
-            byte_count=3,
-            spool_path=str(config.state_dir / "spool" / f"{request_id}.audio"),
-            status="completed",
-            created_at=created_at,
-            updated_at=created_at,
-            notification_summary=summary,
-        ))
+        store.create_or_get(
+            Job(
+                request_id=request_id,
+                thread_id=thread_id,
+                sha256="a" * 64,
+                original_filename="memo.m4a",
+                stored_filename=f"{request_id}.audio",
+                content_type="audio/mp4",
+                byte_count=3,
+                spool_path=str(config.state_dir / "spool" / f"{request_id}.audio"),
+                status="completed",
+                created_at=created_at,
+                updated_at=created_at,
+                notification_summary=summary,
+            )
+        )
 
     add(str(uuid.uuid4()), first_thread, "2026-09-09T01:00:00+00:00", "older note")
     add(str(uuid.uuid4()), second_thread, "2026-09-09T02:00:00+00:00", "other thread")
@@ -249,20 +318,26 @@ async def test_recent_threads_groups_by_thread_and_honors_limit(config: Config):
         payload = await response.json()
 
     assert response.status == 200
-    assert payload == {"threads": [{
-        "thread_id": first_thread,
-        "latest_request_id": latest_request,
-        "recording_count": 2,
-        "latest_status": "completed",
-        "updated_at": "2026-09-09T03:00:00+00:00",
-        "preview": "latest note",
-    }]}
+    assert payload == {
+        "threads": [
+            {
+                "thread_id": first_thread,
+                "latest_request_id": latest_request,
+                "recording_count": 2,
+                "latest_status": "completed",
+                "updated_at": "2026-09-09T03:00:00+00:00",
+                "preview": "latest note",
+            }
+        ]
+    }
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("limit", ["nope", "0", "21"])
 async def test_recent_threads_rejects_invalid_limit(config: Config, limit: str):
-    async with TestClient(TestServer(create_api(config, JobStore(config.state_dir / "jobs.sqlite3")))) as client:
+    async with TestClient(
+        TestServer(create_api(config, JobStore(config.state_dir / "jobs.sqlite3")))
+    ) as client:
         response = await client.get(f"/v1/threads?limit={limit}")
     assert response.status == 400
 
@@ -294,7 +369,10 @@ async def test_multipart_failure_after_audio_durably_removes_private_incoming_sp
 
     class Request:
         content_type = "multipart/form-data"
-        app = {CONFIG_KEY: config, STORE_KEY: JobStore(config.state_dir / "jobs.sqlite3")}
+        app = {
+            CONFIG_KEY: config,
+            STORE_KEY: JobStore(config.state_dir / "jobs.sqlite3"),
+        }
 
         async def multipart(self):
             return BrokenReader()
@@ -309,7 +387,9 @@ async def test_multipart_failure_after_audio_durably_removes_private_incoming_sp
         return real_unlink(path, *args, **kwargs)
 
     def sync(directory):
-        events.append("sync-present" if list(directory.glob(".incoming-*")) else "sync-absent")
+        events.append(
+            "sync-present" if list(directory.glob(".incoming-*")) else "sync-absent"
+        )
         real_sync(directory)
 
     monkeypatch.setattr(Path, "unlink", unlink)
@@ -322,7 +402,9 @@ async def test_multipart_failure_after_audio_durably_removes_private_incoming_sp
 
 
 @pytest.mark.asyncio
-async def test_spool_removes_renamed_file_when_directory_fsync_fails(tmp_path: Path, monkeypatch):
+async def test_spool_removes_renamed_file_when_directory_fsync_fails(
+    tmp_path: Path, monkeypatch
+):
     async def chunks():
         yield b"voice"
 
@@ -345,7 +427,9 @@ async def test_spool_removes_renamed_file_when_directory_fsync_fails(tmp_path: P
 
 
 @pytest.mark.asyncio
-async def test_oversize_spool_durably_removes_temporary_file(tmp_path: Path, monkeypatch):
+async def test_oversize_spool_durably_removes_temporary_file(
+    tmp_path: Path, monkeypatch
+):
     async def chunks():
         yield b"too large"
 
@@ -361,7 +445,11 @@ async def test_oversize_spool_durably_removes_temporary_file(tmp_path: Path, mon
 
     def fsync(fd):
         if events:
-            events.append("sync-absent" if not list(tmp_path.glob(".upload-*")) else "sync-present")
+            events.append(
+                "sync-absent"
+                if not list(tmp_path.glob(".upload-*"))
+                else "sync-present"
+            )
         real_fsync(fd)
 
     monkeypatch.setattr(os, "unlink", unlink)
@@ -370,3 +458,50 @@ async def test_oversize_spool_durably_removes_temporary_file(tmp_path: Path, mon
         await spool_stream(chunks(), tmp_path, "final.audio", 1)
 
     assert events == ["unlink", "sync-absent"]
+
+
+async def post_with_headers(client: TestClient, headers: dict[str, str]):
+    form = FormData()
+    form.add_field("audio", b"1234", filename="memo.m4a", content_type="audio/mp4")
+    return await client.post("/v1/voice-notes", data=form, headers=headers)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "headers",
+    [
+        {"Origin": "https://attacker.example"},
+        {"Origin": "http://127.0.0.1:1"},
+        {"Origin": "null"},
+        {"Sec-Fetch-Site": "cross-site"},
+        {"Origin": "https://attacker.example", "Sec-Fetch-Site": "same-origin"},
+    ],
+)
+async def test_cross_origin_writes_are_refused_without_storing(
+    config: Config, headers: dict[str, str]
+):
+    store = JobStore(config.state_dir / "jobs.sqlite3")
+    async with TestClient(TestServer(create_api(config, store))) as client:
+        response = await post_with_headers(client, headers)
+    assert response.status == 403
+    assert store.list_jobs() == []
+
+
+@pytest.mark.asyncio
+async def test_same_origin_and_headerless_writes_are_accepted(config: Config):
+    store = JobStore(config.state_dir / "jobs.sqlite3")
+    config = replace(config, capture_app_url="https://notes.example.invalid")
+    async with TestClient(TestServer(create_api(config, store))) as client:
+        origin = f"http://{client.server.host}:{client.server.port}"
+        for headers in (
+            {},
+            {"Origin": origin, "Sec-Fetch-Site": "same-origin"},
+            {"Origin": "https://notes.example.invalid"},
+        ):
+            response = await post_with_headers(client, headers)
+            assert response.status == 202, headers
+        # Reads are not restricted by the guard.
+        response = await client.get(
+            "/v1/threads", headers={"Origin": "https://attacker.example"}
+        )
+        assert response.status == 200

@@ -1,0 +1,22 @@
+* { box-sizing: border-box; }
+body { margin: 0; color: #202a27; background: #f4f5f2; font: 16px/1.5 system-ui, sans-serif; }
+main { width: min(42rem, 100% - 2rem); margin: 2rem auto; padding: 1.5rem; background: white; border-radius: .75rem; }
+header { display: flex; align-items: baseline; justify-content: space-between; gap: 1rem; border-bottom: 1px solid #d8dfdb; margin-bottom: 1.25rem; }
+h1 { font-size: 1.6rem; }
+h2 { font-size: 1.15rem; }
+a { color: #17634c; }
+button, select, input, textarea { font: inherit; }
+textarea, input[type="datetime-local"], .runner-options select { width: 100%; margin: .35rem 0 1rem; padding: .65rem; border: 1px solid #aab8b1; border-radius: .35rem; }
+.runner-options { border: 0; padding: 0; margin: 0 0 .5rem; }
+.runner-options legend { padding: 0; font-size: 1.15rem; font-weight: 700; }
+button { border: 0; border-radius: .4rem; padding: .65rem 1rem; background: #17634c; color: white; cursor: pointer; }
+button[value="skip"] { background: #59645f; }
+button:disabled { opacity: .6; }
+.actions { display: flex; flex-wrap: wrap; gap: .75rem; margin: 1rem 0 2rem; }
+.proposal-list { list-style: none; padding: 0; }
+.proposal-list li { border-bottom: 1px solid #d8dfdb; padding: .8rem 0; }
+.proposal-list a { font-weight: 650; }
+.eyebrow { color: #49645a; font-size: .85rem; text-transform: uppercase; letter-spacing: .06em; }
+#proposal-message { min-height: 1.5em; }
+#proposal-history { padding-left: 1.5rem; }
+#proposal-history li { margin: .6rem 0; }

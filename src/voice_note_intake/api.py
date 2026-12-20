@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import uuid
 from dataclasses import asdict
 from pathlib import PurePath
+from urllib.parse import urlsplit
 
 from aiohttp import web
 
@@ -13,7 +16,6 @@ from .store import Job, JobStore, SpoolIntegrityError
 CONFIG_KEY = web.AppKey("config", Config)
 STORE_KEY = web.AppKey("store", JobStore)
 WAKE_KEY = web.AppKey("wake_worker", object)
-
 
 
 def _uuid(value: str | None, *, generate: bool = False) -> str:
@@ -36,8 +38,35 @@ def _job_json(job: Job, idempotent: bool = False) -> dict:
     return data
 
 
+SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
+
+
+@web.middleware
+async def reject_cross_origin_writes(request: web.Request, handler):
+    """Stop other websites from posting to the intake through a visitor's browser.
+
+    Browsers always send Origin (and Sec-Fetch-Site) on cross-site form posts.
+    Clients that send neither, such as curl or iOS Shortcuts, are unaffected.
+    """
+    if request.method not in SAFE_METHODS:
+        origin = request.headers.get("Origin")
+        if request.headers.get("Sec-Fetch-Site") == "cross-site":
+            raise web.HTTPForbidden(text="cross-site requests are not allowed")
+        if origin is not None:
+            allowed = {request.host.lower()}
+            allowed.add(
+                urlsplit(request.app[CONFIG_KEY].capture_app_url).netloc.lower()
+            )
+            if origin == "null" or urlsplit(origin).netloc.lower() not in allowed:
+                raise web.HTTPForbidden(text="cross-origin requests are not allowed")
+    return await handler(request)
+
+
 def create_api(config: Config, store: JobStore) -> web.Application:
-    app = web.Application(client_max_size=config.max_upload_bytes + 1024 * 1024)
+    app = web.Application(
+        client_max_size=config.max_upload_bytes + config.max_text_bytes + 1024 * 1024,
+        middlewares=[reject_cross_origin_writes],
+    )
     app[CONFIG_KEY] = config
     app[STORE_KEY] = store
 
@@ -56,6 +85,12 @@ async def _upload(request: web.Request) -> web.Response:
     request_id: str | None = None
     thread_id: str | None = None
     audio = None
+    audio_field: str | None = None
+    typed_text: str | None = None
+    forwarded_text: str | None = None
+    comment: str | None = None
+    text_parts: set[str] = set()
+    text_bytes = 0
     spooled = None
     supplied_filename = "recording"
     content_type = "application/octet-stream"
@@ -65,10 +100,39 @@ async def _upload(request: web.Request) -> web.Response:
                 request_id = await part.text()
             elif part.name == "thread_id":
                 thread_id = await part.text()
-            elif part.name == "audio" and audio is None:
+            elif part.name in {"text", "forwarded_text", "comment"}:
+                if part.name in text_parts:
+                    raise web.HTTPBadRequest(
+                        text=f"{part.name} field may only be sent once"
+                    )
+                text_parts.add(part.name)
+                raw_text = await part.read(decode=False)
+                try:
+                    decoded = raw_text.decode("utf-8")
+                except UnicodeDecodeError:
+                    raise web.HTTPBadRequest(text=f"{part.name} field must be UTF-8")
+                if part.name in {"text", "forwarded_text"} and not raw_text:
+                    raise web.HTTPBadRequest(text=f"{part.name} field is empty")
+                if part.name == "text" and typed_text is None:
+                    typed_text = decoded
+                    text_bytes += len(raw_text)
+                elif part.name == "forwarded_text" and forwarded_text is None:
+                    forwarded_text = decoded
+                    text_bytes += len(raw_text)
+                elif part.name == "comment" and comment is None:
+                    comment = decoded or None
+                    text_bytes += len(raw_text)
+            elif part.name in {"audio", "comment_audio"}:
+                if audio is not None:
+                    raise web.HTTPBadRequest(text="only one audio field may be sent")
                 audio = part
-                supplied_filename = PurePath((part.filename or "recording").replace("\\", "/")).name[:255]
-                content_type = part.headers.get("Content-Type", "application/octet-stream")[:255]
+                audio_field = part.name
+                supplied_filename = PurePath(
+                    (part.filename or "recording").replace("\\", "/")
+                ).name[:255]
+                content_type = part.headers.get(
+                    "Content-Type", "application/octet-stream"
+                )[:255]
 
                 async def chunks():
                     while chunk := await part.read_chunk(64 * 1024):
@@ -76,13 +140,17 @@ async def _upload(request: web.Request) -> web.Response:
 
                 try:
                     spooled = await spool_stream(
-                        chunks(), config.state_dir / "spool", f".incoming-{uuid.uuid4()}.audio", config.max_upload_bytes
+                        chunks(),
+                        config.state_dir / "spool",
+                        f".incoming-{uuid.uuid4()}.audio",
+                        config.max_upload_bytes,
                     )
                 except EmptyUpload:
                     raise web.HTTPBadRequest(text="audio is empty")
                 except UploadTooLarge:
                     raise web.HTTPRequestEntityTooLarge(
-                        max_size=config.max_upload_bytes, actual_size=config.max_upload_bytes + 1
+                        max_size=config.max_upload_bytes,
+                        actual_size=config.max_upload_bytes + 1,
                     )
     except BaseException:
         if spooled:
@@ -94,11 +162,55 @@ async def _upload(request: web.Request) -> web.Response:
     except (ValueError, AttributeError):
         if spooled:
             durable_unlink(spooled.path)
-        raise web.HTTPBadRequest(text="request_id and thread_id must be canonical UUIDs")
-    if audio is None or spooled is None:
-        raise web.HTTPBadRequest(text="audio field required")
-    final = config.state_dir / "spool" / f"{request_id}.audio"
-    job = Job(
+        raise web.HTTPBadRequest(
+            text="request_id and thread_id must be canonical UUIDs"
+        )
+    voice_audio = audio is not None and audio_field == "audio"
+    forms = sum((voice_audio, typed_text is not None, forwarded_text is not None))
+    invalid_comment_audio = audio_field == "comment_audio" and (
+        forwarded_text is None or "comment" in text_parts
+    )
+    invalid_comment_text = "comment" in text_parts and forwarded_text is None
+    invalid_voice_audio = audio_field == "audio" and (
+        forwarded_text is not None or typed_text is not None
+    )
+    if (
+        forms != 1
+        or invalid_comment_audio
+        or invalid_comment_text
+        or invalid_voice_audio
+    ):
+        if spooled:
+            durable_unlink(spooled.path)
+        raise web.HTTPBadRequest(
+            text="provide exactly one of audio, text, or forwarded_text (comment requires forwarded_text)"
+        )
+    if text_bytes > config.max_text_bytes:
+        if spooled:
+            durable_unlink(spooled.path)
+        raise web.HTTPRequestEntityTooLarge(
+            max_size=config.max_text_bytes,
+            actual_size=text_bytes,
+            text=f"text exceeds the {config.max_text_bytes}-byte VOICE_MAX_TEXT_BYTES limit",
+        )
+    if typed_text is not None:
+        encoded_text = typed_text.encode("utf-8")
+        job = Job(
+            request_id=request_id,
+            thread_id=thread_id,
+            sha256=hashlib.sha256(encoded_text).hexdigest(),
+            original_filename="typed-note",
+            stored_filename="",
+            content_type="text/plain; charset=utf-8",
+            byte_count=len(encoded_text),
+            spool_path="",
+            form="typed",
+            text=typed_text,
+        )
+        saved, created = await asyncio.to_thread(store.create_or_get, job)
+    elif forwarded_text is not None and audio_field == "comment_audio":
+        final = config.state_dir / "spool" / f"{request_id}.audio"
+        job = Job(
             request_id=request_id,
             thread_id=thread_id,
             sha256=spooled.sha256,
@@ -107,16 +219,61 @@ async def _upload(request: web.Request) -> web.Response:
             content_type=content_type,
             byte_count=spooled.byte_count,
             spool_path=str(final),
-    )
-    try:
+            form="forwarded",
+            forwarded_text=forwarded_text,
+            comment_audio=True,
+        )
         try:
-            saved, created = await __import__("asyncio").to_thread(
-                store.install_spool_and_create, job, spooled.path, final
-            )
-        except SpoolIntegrityError as error:
-            raise web.HTTPConflict(text=str(error))
-    finally:
-        durable_unlink(spooled.path)
+            try:
+                saved, created = await asyncio.to_thread(
+                    store.install_spool_and_create, job, spooled.path, final
+                )
+            except SpoolIntegrityError as error:
+                raise web.HTTPConflict(text=str(error))
+        finally:
+            durable_unlink(spooled.path)
+    elif forwarded_text is not None:
+        digest = hashlib.sha256()
+        digest.update(b"forwarded_text\\0")
+        digest.update(forwarded_text.encode("utf-8"))
+        digest.update(b"\\0comment\\0")
+        digest.update((comment or "").encode("utf-8"))
+        job = Job(
+            request_id=request_id,
+            thread_id=thread_id,
+            sha256=digest.hexdigest(),
+            original_filename="forwarded-text",
+            stored_filename="",
+            content_type="text/plain; charset=utf-8",
+            byte_count=text_bytes,
+            spool_path="",
+            form="forwarded",
+            forwarded_text=forwarded_text,
+            comment=comment,
+        )
+        saved, created = await asyncio.to_thread(store.create_or_get, job)
+    else:
+        final = config.state_dir / "spool" / f"{request_id}.audio"
+        job = Job(
+            request_id=request_id,
+            thread_id=thread_id,
+            sha256=spooled.sha256,
+            original_filename=supplied_filename,
+            stored_filename=final.name,
+            content_type=content_type,
+            byte_count=spooled.byte_count,
+            spool_path=str(final),
+            form="voice",
+        )
+        try:
+            try:
+                saved, created = await asyncio.to_thread(
+                    store.install_spool_and_create, job, spooled.path, final
+                )
+            except SpoolIntegrityError as error:
+                raise web.HTTPConflict(text=str(error))
+        finally:
+            durable_unlink(spooled.path)
     if created and (wake := request.app.get(WAKE_KEY)):
         wake()
     return web.json_response(_job_json(saved, not created), status=202)

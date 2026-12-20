@@ -8,7 +8,7 @@ Real inference passed. Local test services passed 116 checks. Older tests passed
 
 - Package `voice_note_intake-0.1.0-py3-none-any.whl`. SHA-256 `a611f42310c326d0296af87cdd9200a239c0ee73af5fd593ab2e14befee4c96a`. Rebuild matched the installed package and frozen issue-6 package.
 - Source SHA-256 `ac8e04ceef1fde97cc848d0d64aa096d519785a5556cfdd3b9cacc928e946baf`. No release Git history at that time. [File list and checksum method](sanitized-evidence.json).
-- Linux `6.12.100+deb13-amd64`, Python 3.13.5, uv 0.11.2, ffmpeg 7.1.5. Fresh external Python environment with normal dependencies. Listener used neither source imports nor Hermes. Older pytest tests used a separate environment.
+- Linux `6.12.100+deb13-amd64`, Python 3.13.5, uv 0.11.2, ffmpeg 7.1.5. Fresh external Python environment with normal dependencies. Listener used neither source imports nor private deployment code. Older pytest tests used a separate environment.
 
 ## What passed
 

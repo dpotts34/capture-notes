@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#253c35">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <meta name="apple-mobile-web-app-title" content="Capture">
+  <link rel="manifest" href="./manifest.webmanifest">
+  <link rel="apple-touch-icon" href="./capture-icon.svg">
+  <link rel="stylesheet" href="./capture.css">
+  <title>Capture</title>
+  <script src="./capture.js" defer></script>
+</head>
+<body>
+  <main>
+    <header class="topbar"><span class="brand-mark" aria-hidden="true">C</span><span>Capture</span></header>
+    <nav class="screen-nav" aria-label="Capture type">
+      <button type="button" data-screen="record" aria-current="false">Record</button>
+      <button type="button" data-screen="type" aria-current="page">Type</button>
+      <button type="button" data-screen="forward" aria-current="false">Forward</button>
+    </nav>
+    <section class="compose" data-panel="record" aria-labelledby="record-heading" hidden>
+      <p class="eyebrow">NEW CAPTURE</p>
+      <h1 id="record-heading">Record</h1>
+      <p>Record a voice note.</p>
+      <div class="record-controls">
+        <button id="start-recording" class="primary" type="button">Start recording</button>
+        <button id="stop-recording" type="button" disabled>Stop recording</button>
+      </div>
+      <audio id="recording-preview" controls hidden></audio>
+      <div class="field-row">
+        <label for="record-thread-choice">Thread</label>
+        <select id="record-thread-choice" data-thread-choice aria-label="Choose a thread"></select>
+      </div>
+      <button id="send-recording" class="primary" type="button" disabled>Send recording</button>
+      <p id="record-message" class="message" role="status" aria-live="polite"></p>
+    </section>
+    <section class="compose" data-panel="type" aria-labelledby="type-heading">
+      <p class="eyebrow">NEW CAPTURE</p>
+      <h1 id="type-heading">Type</h1>
+      <label for="capture-text">Your note</label>
+      <textarea id="capture-text" rows="8" maxlength="1048576" placeholder="Write a thought to keep…" autocapitalize="sentences"></textarea>
+      <div class="field-row">
+        <label for="thread-choice">Thread</label>
+        <select id="thread-choice" data-thread-choice aria-label="Choose a thread">
+          <option value="new">Start a new thread</option>
+        </select>
+      </div>
+      <button id="send-capture" class="primary" type="button">Send note</button>
+      <p id="compose-message" class="message" role="status" aria-live="polite"></p>
+    </section>
+    <section class="compose" data-panel="forward" aria-labelledby="forward-heading" hidden>
+      <p class="eyebrow">NEW CAPTURE</p>
+      <h1 id="forward-heading">Forward</h1>
+      <label for="forwarded-text">Forwarded text or link</label>
+      <textarea id="forwarded-text" rows="6" maxlength="1048576" placeholder="Paste or read the clipboard…" autocapitalize="sentences"></textarea>
+      <div class="record-controls">
+        <button id="read-clipboard" type="button">Read clipboard</button>
+      </div>
+      <label for="forward-comment">Your comment (optional)</label>
+      <textarea id="forward-comment" rows="3" maxlength="1048576" placeholder="Why are you keeping this?"></textarea>
+      <div class="record-controls">
+        <button id="start-comment-recording" type="button">Record spoken comment</button>
+        <button id="stop-comment-recording" type="button" disabled>Stop comment</button>
+      </div>
+      <audio id="comment-preview" controls hidden></audio>
+      <div class="field-row">
+        <label for="forward-thread-choice">Thread</label>
+        <select id="forward-thread-choice" data-thread-choice aria-label="Choose a thread"></select>
+      </div>
+      <button id="send-forward" class="primary" type="button">Send forward</button>
+      <p id="forward-message" class="message" role="status" aria-live="polite"></p>
+    </section>
+    <section class="outbox" aria-labelledby="outbox-heading">
+      <div class="outbox-heading">
+        <div><p class="eyebrow">ON THIS DEVICE</p><h2 id="outbox-heading">Recent captures</h2></div>
+        <span id="waiting-count" class="count" aria-live="polite">0 waiting</span>
+      </div>
+      <p id="empty-state" class="empty">Your captures will appear here.</p>
+      <ul id="capture-list" class="capture-list" aria-live="polite"></ul>
+    </section>
+    <footer id="retention-message">Captures stay on this device for 30 days after completion.</footer>
+  </main>
+</body>
+</html>

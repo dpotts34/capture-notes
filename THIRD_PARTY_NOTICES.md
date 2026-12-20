@@ -34,7 +34,7 @@ SOFTWARE.
 
 ### Distribution boundary
 
-Intake package contains project Python modules and metadata only. No dependencies, Python, build tools, or test frameworks bundled. Proxies and checks use the standard library. Proxies call your FFmpeg installation. Project Apache-2.0 does not relicense external software.
+Intake package contains the project's Python modules, the capture app's HTML, CSS, JavaScript, web manifest and SVG icon (all original project work, with no bundled third-party code or fonts), and package metadata. No dependencies, Python, build tools, or test frameworks bundled. Proxies and checks use the standard library. Proxies call your FFmpeg installation. Project Apache-2.0 does not relicense external software.
 
 Audited versions, not locked future installs. Requires `aiohttp>=3.11,<4`, `PyYAML>=6,<7`, `markdown-it-py>=3,<5`, Python `>=3.13`.
 

@@ -68,12 +68,46 @@ def test_existing_database_migrates_note_recovery_metadata(tmp_path: Path):
                 created_at TEXT NOT NULL, updated_at TEXT NOT NULL
             )
         """)
+        db.execute(
+            "INSERT INTO jobs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "123e4567-e89b-12d3-a456-426614174000",
+                "123e4567-e89b-12d3-a456-426614174001",
+                "a" * 64,
+                "memo.m4a",
+                "memo.audio",
+                "audio/mp4",
+                10,
+                "spool/memo.audio",
+                None,
+                None,
+                None,
+                "received",
+                None,
+                None,
+                0,
+                "2026-01-01T00:00:00+00:00",
+                "2026-01-01T00:00:00+00:00",
+            ),
+        )
 
-    JobStore(path)
+    migrated = JobStore(path)
 
     with closing(sqlite3.connect(path)) as db, db:
         columns = {row[1] for row in db.execute("PRAGMA table_info(jobs)")}
-        assert {"notification_summary", "note_sha256"} <= columns
+        assert {
+            "notification_summary",
+            "note_sha256",
+            "form",
+            "text",
+            "forwarded_text",
+            "comment",
+            "comment_audio",
+        } <= columns
+    saved = migrated.get("123e4567-e89b-12d3-a456-426614174000")
+    assert saved.form == "voice"
+    assert saved.text is None
+    assert saved.comment_audio is False
     del db
     gc.collect()
 
@@ -135,6 +169,278 @@ def test_store_creates_missing_regular_database_and_all_migrations(tmp_path: Pat
     assert {field.name for field in __import__("dataclasses").fields(Job)} == columns
 
 
+def test_proposal_migration_preserves_unknown_columns_and_is_idempotent(
+    tmp_path: Path,
+):
+    path = tmp_path / "jobs.sqlite3"
+    with closing(sqlite3.connect(path)) as db:
+        db.execute(
+            """
+            CREATE TABLE proposals (
+                proposal_id TEXT PRIMARY KEY,
+                request_id TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                reason TEXT NOT NULL,
+                content TEXT NOT NULL,
+                proposed_at TEXT,
+                status TEXT NOT NULL,
+                runner TEXT,
+                proposer_session_ref TEXT,
+                runner_session_ref TEXT,
+                notification_event_id TEXT,
+                reminder_event_id TEXT,
+                notification_claimed_until TEXT,
+                reminder_claimed_until TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                approved_at TEXT,
+                completed_at TEXT,
+                future_runner_marker TEXT
+            )
+            """
+        )
+        db.execute(
+            "INSERT INTO proposals VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "legacy-proposal",
+                str(uuid.uuid4()),
+                "research_note",
+                "Retain metadata",
+                "Existing proposal.",
+                None,
+                "pending",
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                "2030-01-01T00:00:00+00:00",
+                "2030-01-01T00:00:00+00:00",
+                None,
+                None,
+                "runner-metadata",
+            ),
+        )
+        db.commit()
+
+    store = JobStore(path)
+    proposal = store.get_proposal("legacy-proposal")
+    assert proposal is not None
+    assert proposal["future_runner_marker"] == "runner-metadata"
+    with closing(sqlite3.connect(path)) as db:
+        columns = {row[1]: row for row in db.execute("PRAGMA table_info(proposals)")}
+    assert columns["request_id"][3] == 0
+    assert "note_path" in columns
+    assert "revises_proposal_id" in columns
+    assert "future_runner_marker" in columns
+
+    migrated_again = JobStore(path).get_proposal("legacy-proposal")
+    assert migrated_again is not None
+    assert migrated_again["future_runner_marker"] == "runner-metadata"
+
+
+LEGACY_PREFERENCES = """
+    CREATE TABLE proposal_preferences (
+        singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+        {runner}_model TEXT NOT NULL,
+        {runner}_effort TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    )
+"""
+
+
+def _research_drafts(count: int) -> list[dict[str, str]]:
+    return [
+        {"kind": "research_note", "reason": f"Idea {number}", "content": "Look."}
+        for number in range(count)
+    ]
+
+
+def _start_run(store: JobStore, proposal_id: str, runner: str, model, effort) -> bool:
+    return store.start_proposal_run(
+        proposal_id, runner, model, effort, str(uuid.uuid4()), "token-hash"
+    )
+
+
+def _tables(path: Path) -> set[str]:
+    with closing(sqlite3.connect(path)) as db:
+        return {
+            row[0]
+            for row in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+        }
+
+
+def test_last_choices_are_remembered_for_each_runner_separately(tmp_path: Path):
+    store = JobStore(tmp_path / "jobs.sqlite3")
+    assert store.last_runner_options() == {}
+    ids = [
+        record["proposal_id"]
+        for record in store.create_proposals(str(uuid.uuid4()), _research_drafts(4))
+    ]
+
+    assert _start_run(store, ids[0], "alpha", "a-1", "low")
+    assert _start_run(store, ids[1], "beta", "b-1", None)
+    assert _start_run(store, ids[2], "plain", None, None)
+    assert store.last_runner_options() == {
+        "alpha": {"model": "a-1", "effort": "low"},
+        "beta": {"model": "b-1", "effort": None},
+    }
+
+    assert _start_run(store, ids[3], "alpha", "a-2", "high")
+    assert store.last_runner_options() == {
+        "alpha": {"model": "a-2", "effort": "high"},
+        "beta": {"model": "b-1", "effort": None},
+    }
+    started = store.get_proposal(ids[3])
+    assert (started["runner"], started["model"], started["effort"]) == (
+        "alpha",
+        "a-2",
+        "high",
+    )
+    plain = store.get_proposal(ids[2])
+    assert (plain["runner"], plain["model"], plain["effort"]) == ("plain", None, None)
+
+
+def test_earlier_single_runner_preference_table_migrates_in_place(tmp_path: Path):
+    path = tmp_path / "jobs.sqlite3"
+    store = JobStore(path)
+    (proposal,) = store.create_proposals(str(uuid.uuid4()), _research_drafts(1))
+    assert _start_run(store, proposal["proposal_id"], "acme", "test/model", "high")
+    # Put the file into the shape the first release with runners left behind: the
+    # remembered choice sits in a one-row table named after its runner.
+    with closing(sqlite3.connect(path)) as db:
+        db.execute("DROP TABLE runner_preferences")
+        db.execute(LEGACY_PREFERENCES.format(runner="acme"))
+        db.execute(
+            "INSERT INTO proposal_preferences VALUES (1, 'test/model', 'high', "
+            "'2030-01-01T00:00:00+00:00')"
+        )
+        db.commit()
+
+    migrated = JobStore(path)
+
+    assert migrated.last_runner_options() == {
+        "acme": {"model": "test/model", "effort": "high"}
+    }
+    assert "proposal_preferences" not in _tables(path)
+    kept = migrated.get_proposal(proposal["proposal_id"])
+    assert (kept["status"], kept["runner"], kept["model"], kept["effort"]) == (
+        "running",
+        "acme",
+        "test/model",
+        "high",
+    )
+    assert JobStore(path).last_runner_options() == migrated.last_runner_options()
+
+
+def test_preferences_recorded_by_the_earlier_release_after_a_rollback_are_merged(
+    tmp_path: Path,
+):
+    path = tmp_path / "jobs.sqlite3"
+    JobStore(path)
+    now = datetime.now(UTC)
+    with closing(sqlite3.connect(path)) as db:
+        db.execute(
+            "INSERT INTO runner_preferences VALUES ('acme', 'new/model', 'low', ?)",
+            ((now - timedelta(hours=1)).isoformat(),),
+        )
+        db.execute(
+            "INSERT INTO runner_preferences VALUES ('other', 'other/model', NULL, ?)",
+            ((now - timedelta(hours=1)).isoformat(),),
+        )
+        db.execute(LEGACY_PREFERENCES.format(runner="acme"))
+        db.execute(
+            "INSERT INTO proposal_preferences VALUES (1, 'rolled-back/model', 'high', ?)",
+            (now.isoformat(),),
+        )
+        db.commit()
+
+    assert JobStore(path).last_runner_options() == {
+        "acme": {"model": "rolled-back/model", "effort": "high"},
+        "other": {"model": "other/model", "effort": None},
+    }
+
+    with closing(sqlite3.connect(path)) as db:
+        db.execute(LEGACY_PREFERENCES.format(runner="acme"))
+        db.execute(
+            "INSERT INTO proposal_preferences VALUES (1, 'stale/model', 'low', ?)",
+            ((now - timedelta(days=1)).isoformat(),),
+        )
+        db.commit()
+    assert JobStore(path).last_runner_options()["acme"] == {
+        "model": "rolled-back/model",
+        "effort": "high",
+    }
+    assert "proposal_preferences" not in _tables(path)
+
+
+def test_empty_earlier_preference_table_is_dropped(tmp_path: Path):
+    path = tmp_path / "jobs.sqlite3"
+    JobStore(path)
+    with closing(sqlite3.connect(path)) as db:
+        db.execute(LEGACY_PREFERENCES.format(runner="acme"))
+        db.commit()
+
+    assert JobStore(path).last_runner_options() == {}
+    assert "proposal_preferences" not in _tables(path)
+
+
+def test_new_and_pre_proposal_databases_start_without_remembered_choices(
+    tmp_path: Path,
+):
+    fresh = tmp_path / "fresh.sqlite3"
+    assert JobStore(fresh).last_runner_options() == {}
+    assert {"runner_preferences"} <= _tables(fresh)
+    assert "proposal_preferences" not in _tables(fresh)
+
+    older = tmp_path / "older.sqlite3"
+    with closing(sqlite3.connect(older)) as db, db:
+        db.execute("""
+            CREATE TABLE jobs (
+                request_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, sha256 TEXT NOT NULL,
+                original_filename TEXT NOT NULL, stored_filename TEXT NOT NULL,
+                content_type TEXT NOT NULL, byte_count INTEGER NOT NULL,
+                spool_path TEXT NOT NULL, archive_path TEXT, transcript_path TEXT,
+                note_path TEXT, status TEXT NOT NULL, error_stage TEXT,
+                error_message TEXT, retry_count INTEGER NOT NULL,
+                created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+            )
+        """)
+    assert JobStore(older).last_runner_options() == {}
+    assert {"proposals", "runner_preferences"} <= _tables(older)
+    assert "proposal_preferences" not in _tables(older)
+
+
+def test_list_proposals_past_contains_terminal_statuses(tmp_path: Path):
+    store = JobStore(tmp_path / "jobs.sqlite3")
+    request_id = str(uuid.uuid4())
+    records = store.create_proposals(
+        request_id,
+        [
+            {
+                "kind": "research_note",
+                "reason": "Keep history",
+                "content": "A proposal.",
+            }
+            for _ in range(7)
+        ],
+    )
+    statuses = ("done", "skipped", "failed", "expired", "revised", "approved")
+    with closing(sqlite3.connect(store.path)) as db:
+        for record, status in zip(records, (*statuses, "pending"), strict=True):
+            db.execute(
+                "UPDATE proposals SET status = ? WHERE proposal_id = ?",
+                (status, record["proposal_id"]),
+            )
+        db.commit()
+
+    past = store.list_proposals("past")
+    assert {proposal["status"] for proposal in past} == set(statuses)
+    assert len(past) == len(statuses)
+
+
 def test_store_does_not_recreate_database_missing_after_initialization(tmp_path: Path):
     path = tmp_path / "jobs.sqlite3"
     store = JobStore(path)
@@ -146,7 +452,9 @@ def test_store_does_not_recreate_database_missing_after_initialization(tmp_path:
     assert not path.exists()
 
 
-def test_store_rejects_database_substituted_only_during_sqlite_connect(tmp_path: Path, monkeypatch):
+def test_store_rejects_database_substituted_only_during_sqlite_connect(
+    tmp_path: Path, monkeypatch
+):
     path = tmp_path / "jobs.sqlite3"
     replacement = tmp_path / "replacement.sqlite3"
     store = JobStore(path)
@@ -171,7 +479,9 @@ def test_store_rejects_database_substituted_only_during_sqlite_connect(tmp_path:
         store.get(replacement_only.request_id)
 
 
-def test_notification_nonce_is_created_once_under_claim_and_survives_reopen(tmp_path: Path):
+def test_notification_nonce_is_created_once_under_claim_and_survives_reopen(
+    tmp_path: Path,
+):
     path = tmp_path / "jobs.sqlite3"
     store = JobStore(path)
     job = make_job()
@@ -198,7 +508,9 @@ def test_notification_nonce_checks_lease_after_waiting_for_write_lock(tmp_path: 
 
     def traced_connect():
         db = real_connect()
-        db.set_trace_callback(lambda sql: attempted.set() if sql == "BEGIN IMMEDIATE" else None)
+        db.set_trace_callback(
+            lambda sql: attempted.set() if sql == "BEGIN IMMEDIATE" else None
+        )
         return db
 
     store._connect = traced_connect
@@ -234,7 +546,9 @@ def test_claim_lease_starts_after_waiting_for_write_lock(tmp_path: Path):
 
     def traced_connect():
         db = real_connect()
-        db.set_trace_callback(lambda sql: attempted.set() if sql == "BEGIN IMMEDIATE" else None)
+        db.set_trace_callback(
+            lambda sql: attempted.set() if sql == "BEGIN IMMEDIATE" else None
+        )
         return db
 
     store._connect = traced_connect
@@ -263,7 +577,9 @@ def test_renew_claim_does_not_resurrect_expired_lease(tmp_path: Path):
     assert store.renew_claim(job.request_id, "worker", 60) is False
 
 
-def test_renew_claim_rejects_lease_that_expires_while_waiting_for_write_lock(tmp_path: Path):
+def test_renew_claim_rejects_lease_that_expires_while_waiting_for_write_lock(
+    tmp_path: Path,
+):
     path = tmp_path / "jobs.sqlite3"
     store = JobStore(path)
     job = make_job()
@@ -275,14 +591,18 @@ def test_renew_claim_rejects_lease_that_expires_while_waiting_for_write_lock(tmp
 
     def traced_connect():
         db = real_connect()
-        db.set_trace_callback(lambda sql: attempted.set() if sql.startswith("BEGIN") else None)
+        db.set_trace_callback(
+            lambda sql: attempted.set() if sql.startswith("BEGIN") else None
+        )
         return db
 
     store._connect = traced_connect
     with __import__("contextlib").closing(sqlite3.connect(path, timeout=10)) as blocker:
         blocker.execute("BEGIN IMMEDIATE")
         thread = __import__("threading").Thread(
-            target=lambda: result.append(store.renew_claim(job.request_id, "worker", 60))
+            target=lambda: result.append(
+                store.renew_claim(job.request_id, "worker", 60)
+            )
         )
         thread.start()
         assert attempted.wait(1)
@@ -291,11 +611,15 @@ def test_renew_claim_rejects_lease_that_expires_while_waiting_for_write_lock(tmp
     thread.join(1)
 
     assert not thread.is_alive() and result == [False]
-    assert datetime.fromisoformat(JobStore(path).get(job.request_id).claim_expires_at) <= datetime.now(UTC)
+    assert datetime.fromisoformat(
+        JobStore(path).get(job.request_id).claim_expires_at
+    ) <= datetime.now(UTC)
 
 
 @pytest.mark.parametrize("operation", ["transition", "record_failure"])
-def test_claimed_update_checks_lease_after_waiting_for_write_lock(tmp_path: Path, operation: str):
+def test_claimed_update_checks_lease_after_waiting_for_write_lock(
+    tmp_path: Path, operation: str
+):
     path = tmp_path / "jobs.sqlite3"
     store = JobStore(path)
     job = make_job()
@@ -307,7 +631,9 @@ def test_claimed_update_checks_lease_after_waiting_for_write_lock(tmp_path: Path
 
     def traced_connect():
         db = real_connect()
-        db.set_trace_callback(lambda sql: attempted.set() if sql.startswith("BEGIN") else None)
+        db.set_trace_callback(
+            lambda sql: attempted.set() if sql.startswith("BEGIN") else None
+        )
         return db
 
     store._connect = traced_connect
@@ -319,7 +645,9 @@ def test_claimed_update_checks_lease_after_waiting_for_write_lock(tmp_path: Path
                 if operation == "transition":
                     store.transition(job.request_id, "archived", owner="worker")
                 else:
-                    store.record_failure(job.request_id, "archive", "error", owner="worker")
+                    store.record_failure(
+                        job.request_id, "archive", "error", owner="worker"
+                    )
             except BaseException as error:
                 result.append(error)
 
@@ -342,7 +670,9 @@ def test_failure_attempt_is_retryable_below_limit_and_terminal_at_limit(tmp_path
     store.create_or_get(item)
 
     first = store.record_failure(item.request_id, "archive", "offline", max_retries=2)
-    second = store.record_failure(item.request_id, "archive", "still offline", max_retries=2)
+    second = store.record_failure(
+        item.request_id, "archive", "still offline", max_retries=2
+    )
 
     assert first.status == "received" and first.retry_count == 1
     assert first.claim_owner is None and first.claim_expires_at is None
@@ -351,11 +681,19 @@ def test_failure_attempt_is_retryable_below_limit_and_terminal_at_limit(tmp_path
     assert second.claim_owner is None and second.claim_expires_at is None
 
 
-def test_recovery_terminalizes_legacy_nonterminal_job_and_queues_notification(tmp_path: Path):
+def test_recovery_terminalizes_legacy_nonterminal_job_and_queues_notification(
+    tmp_path: Path,
+):
     store = JobStore(tmp_path / "jobs.sqlite3")
     item = make_job()
     store.create_or_get(item)
-    store.transition(item.request_id, "received", retry_count=2, claim_owner="dead", claim_expires_at="9999-01-01")
+    store.transition(
+        item.request_id,
+        "received",
+        retry_count=2,
+        claim_owner="dead",
+        claim_expires_at="9999-01-01",
+    )
 
     assert [job.request_id for job in store.recoverable(2)] == [item.request_id]
     saved = store.get(item.request_id)
@@ -408,8 +746,11 @@ def test_install_rejects_symlinked_spool_root_without_deleting_target(tmp_path: 
     target.write_bytes(b"preserve")
     spool.symlink_to(hostile, target_is_directory=True)
     item = __import__("dataclasses").replace(
-        make_job(), byte_count=5, sha256=hashlib.sha256(b"voice").hexdigest(),
-        stored_filename=target.name, spool_path=str(spool / target.name),
+        make_job(),
+        byte_count=5,
+        sha256=hashlib.sha256(b"voice").hexdigest(),
+        stored_filename=target.name,
+        spool_path=str(spool / target.name),
     )
     store = JobStore(state / "jobs.sqlite3")
 
@@ -502,16 +843,22 @@ def test_stale_owner_cannot_transition_reclaimed_job(tmp_path: Path):
     store.claim_next("worker-b", 60, now=now + timedelta(seconds=2))
 
     with __import__("pytest").raises(RuntimeError, match="lease"):
-        store.transition(item.request_id, "archived", owner="worker-a", archive_path="stale")
+        store.transition(
+            item.request_id, "archived", owner="worker-a", archive_path="stale"
+        )
 
     saved = store.get(item.request_id)
     assert saved.status == "received" and saved.claim_owner == "worker-b"
 
 
 @pytest.mark.parametrize(
-    "exit_outcome", [sqlite3.OperationalError("renew failed"), False], ids=["sqlite-error", "lease-lost"]
+    "exit_outcome",
+    [sqlite3.OperationalError("renew failed"), False],
+    ids=["sqlite-error", "lease-lost"],
 )
-def test_claimed_effect_cancellation_is_not_masked_by_exit_renewal(tmp_path: Path, monkeypatch, exit_outcome):
+def test_claimed_effect_cancellation_is_not_masked_by_exit_renewal(
+    tmp_path: Path, monkeypatch, exit_outcome
+):
     store = JobStore(tmp_path / "jobs.sqlite3")
     item = make_job()
     store.create_or_get(item)
@@ -543,9 +890,15 @@ def test_retention_deletes_oldest_completed_only_and_records_outcome(tmp_path: P
         for artifact in (spool, transcript, note):
             artifact.write_text("keep")
         item = __import__("dataclasses").replace(
-            item, byte_count=len(data), sha256=hashlib.sha256(data).hexdigest(),
-            stored_filename=archive.name, archive_path=str(archive), spool_path=str(spool),
-            transcript_path=str(transcript), note_path=str(note), status=status,
+            item,
+            byte_count=len(data),
+            sha256=hashlib.sha256(data).hexdigest(),
+            stored_filename=archive.name,
+            archive_path=str(archive),
+            spool_path=str(spool),
+            transcript_path=str(transcript),
+            note_path=str(note),
+            status=status,
         )
         store.create_or_get(item)
         store.transition(item.request_id, status)
@@ -573,21 +926,30 @@ def test_retention_deletes_oldest_completed_only_and_records_outcome(tmp_path: P
 def test_retention_records_missing_completed_and_respects_exact_cap(tmp_path: Path):
     store = JobStore(tmp_path / "jobs.sqlite3")
     missing = __import__("dataclasses").replace(
-        make_job(), byte_count=3, stored_filename="missing.audio",
-        archive_path=str(tmp_path / "missing.audio"), status="completed"
+        make_job(),
+        byte_count=3,
+        stored_filename="missing.audio",
+        archive_path=str(tmp_path / "missing.audio"),
+        status="completed",
     )
     boundary_path = tmp_path / "boundary.audio"
     boundary_path.write_bytes(b"1234")
     boundary = __import__("dataclasses").replace(
-        make_job(), byte_count=4, sha256=hashlib.sha256(b"1234").hexdigest(),
-        stored_filename=boundary_path.name, archive_path=str(boundary_path), status="completed"
+        make_job(),
+        byte_count=4,
+        sha256=hashlib.sha256(b"1234").hexdigest(),
+        stored_filename=boundary_path.name,
+        archive_path=str(boundary_path),
+        status="completed",
     )
     store.create_or_get(missing)
     store.transition(missing.request_id, "completed")
     store.create_or_get(boundary)
     store.transition(boundary.request_id, "completed")
 
-    assert store.enforce_archive_retention(4, tmp_path) == [(missing.request_id, "missing")]
+    assert store.enforce_archive_retention(4, tmp_path) == [
+        (missing.request_id, "missing")
+    ]
     assert boundary_path.exists()
     assert store.get(missing.request_id).archive_delete_outcome == "missing"
 
@@ -597,8 +959,12 @@ def test_retention_recovers_delete_intent_after_crash(tmp_path: Path, monkeypatc
     archive = tmp_path / "original.audio"
     archive.write_bytes(b"1234")
     item = __import__("dataclasses").replace(
-        make_job(), byte_count=4, sha256=hashlib.sha256(b"1234").hexdigest(),
-        stored_filename=archive.name, archive_path=str(archive), status="completed"
+        make_job(),
+        byte_count=4,
+        sha256=hashlib.sha256(b"1234").hexdigest(),
+        stored_filename=archive.name,
+        archive_path=str(archive),
+        status="completed",
     )
     store.create_or_get(item)
     store.transition(item.request_id, "completed")
@@ -613,21 +979,31 @@ def test_retention_recovers_delete_intent_after_crash(tmp_path: Path, monkeypatc
     with __import__("pytest").raises(SystemExit, match="crash"):
         store.enforce_archive_retention(0, tmp_path)
     pending = store.get(item.request_id)
-    assert pending.archive_delete_outcome == "deleting" and pending.archive_deleted_at is None
+    assert (
+        pending.archive_delete_outcome == "deleting"
+        and pending.archive_deleted_at is None
+    )
 
     monkeypatch.setattr(os, "unlink", real_unlink)
-    assert JobStore(store.path).enforce_archive_retention(0, tmp_path) == [(item.request_id, "deleted")]
+    assert JobStore(store.path).enforce_archive_retention(0, tmp_path) == [
+        (item.request_id, "deleted")
+    ]
     assert store.get(item.request_id).archive_delete_outcome == "deleted"
 
 
 @pytest.mark.parametrize("replacement", ["fifo", "symlink", "wrong-content"])
-def test_retention_preserves_hostile_pending_delete_object(tmp_path: Path, replacement: str):
+def test_retention_preserves_hostile_pending_delete_object(
+    tmp_path: Path, replacement: str
+):
     store = JobStore(tmp_path / "jobs.sqlite3")
     expected = b"expected"
     archive = tmp_path / "audio.m4a"
     item = __import__("dataclasses").replace(
-        make_job(), byte_count=len(expected), sha256=hashlib.sha256(expected).hexdigest(),
-        archive_path=str(archive), status="completed",
+        make_job(),
+        byte_count=len(expected),
+        sha256=hashlib.sha256(expected).hexdigest(),
+        archive_path=str(archive),
+        status="completed",
     )
     store.create_or_get(item)
     store.transition(item.request_id, "completed")
@@ -645,11 +1021,15 @@ def test_retention_preserves_hostile_pending_delete_object(tmp_path: Path, repla
     else:
         archive.write_bytes(b"wrong!!!")
 
-    assert store.enforce_archive_retention(0, tmp_path) == [(item.request_id, "conflict")]
+    assert store.enforce_archive_retention(0, tmp_path) == [
+        (item.request_id, "conflict")
+    ]
 
     saved = store.get(item.request_id)
     assert archive.exists() or archive.is_symlink()
-    assert saved.archive_delete_outcome == "deleting" and saved.archive_deleted_at is None
+    assert (
+        saved.archive_delete_outcome == "deleting" and saved.archive_deleted_at is None
+    )
     assert saved.error_stage == "retention" and "conflict" in saved.error_message
     assert outside.read_bytes() == expected
 
@@ -665,14 +1045,19 @@ def test_retention_rejects_archive_under_symlinked_parent(tmp_path: Path):
     archive = configured_archive / "audio.m4a"
     archive.write_bytes(data)
     item = __import__("dataclasses").replace(
-        make_job(), byte_count=len(data), sha256=hashlib.sha256(data).hexdigest(),
-        archive_path=str(archive), status="completed",
+        make_job(),
+        byte_count=len(data),
+        sha256=hashlib.sha256(data).hexdigest(),
+        archive_path=str(archive),
+        status="completed",
     )
     store = JobStore(tmp_path / "jobs.sqlite3")
     store.create_or_get(item)
     store.transition(item.request_id, "completed")
 
-    assert store.enforce_archive_retention(0, configured_archive) == [(item.request_id, "conflict")]
+    assert store.enforce_archive_retention(0, configured_archive) == [
+        (item.request_id, "conflict")
+    ]
     assert archive.read_bytes() == data
     assert store.get(item.request_id).archive_delete_outcome == "deleting"
 
@@ -682,8 +1067,12 @@ def test_retention_syncs_unlink_before_outcome_and_recovery_converges(tmp_path: 
     archive = tmp_path / "original.audio"
     archive.write_bytes(b"1234")
     item = __import__("dataclasses").replace(
-        make_job(), byte_count=4, sha256=hashlib.sha256(b"1234").hexdigest(),
-        stored_filename=archive.name, archive_path=str(archive), status="completed"
+        make_job(),
+        byte_count=4,
+        sha256=hashlib.sha256(b"1234").hexdigest(),
+        stored_filename=archive.name,
+        archive_path=str(archive),
+        status="completed",
     )
     store.create_or_get(item)
     store.transition(item.request_id, "completed")
@@ -699,13 +1088,20 @@ def test_retention_syncs_unlink_before_outcome_and_recovery_converges(tmp_path: 
 
     with __import__("pytest").MonkeyPatch.context() as monkeypatch:
         monkeypatch.setattr(os, "fsync", fail_first_sync)
-        assert store.enforce_archive_retention(0, tmp_path) == [(item.request_id, "conflict")]
+        assert store.enforce_archive_retention(0, tmp_path) == [
+            (item.request_id, "conflict")
+        ]
     pending = store.get(item.request_id)
     assert not archive.exists()
-    assert pending.archive_delete_outcome == "deleting" and pending.archive_deleted_at is None
+    assert (
+        pending.archive_delete_outcome == "deleting"
+        and pending.archive_deleted_at is None
+    )
 
     recovered = JobStore(store.path)
-    assert recovered.enforce_archive_retention(100, tmp_path) == [(item.request_id, "deleted")]
+    assert recovered.enforce_archive_retention(100, tmp_path) == [
+        (item.request_id, "deleted")
+    ]
     recovered_item = recovered.get(item.request_id)
     assert recovered_item.archive_delete_outcome == "deleted"
     assert recovered_item.archive_deleted_at is not None

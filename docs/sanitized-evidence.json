@@ -57,7 +57,7 @@
   "real": {
     "result": "PASS",
     "checks": [
-      "clean installed distribution imports from external environment, no source/Hermes path",
+      "clean installed distribution imports from external environment, no source path",
       "documented private state setup and loopback readiness",
       "known-speech WAV accepted durably with HTTP 202",
       "actual ASR transcript and model-generated note/thread preserve known-speech meaning",
@@ -91,15 +91,15 @@
     "exclusions": [
       {
         "check": "test_deploy.py::test_user_unit_uses_portable_home_specifiers",
-        "reason": "Private deployment service, Hermes environment file and fixed NFS/vault paths are intentionally not shipped."
+        "reason": "Private deployment service, private environment file and fixed NFS/vault paths are intentionally not shipped."
       },
       {
         "check": "test_vault_sync.py::test_sync_lints_and_publishes_all_existing_hermes_changes",
-        "reason": "Legacy inferred-origin/external lint interpreter and broad Hermes-vault publication are intentionally unsupported. Installed restricted publication has controlled and real-worker coverage."
+        "reason": "Legacy inferred-origin/external lint interpreter and broad whole-vault publication are intentionally unsupported. Installed restricted publication has controlled and real-worker coverage."
       },
       {
         "check": "test_config.py::test_defaults_match_runtime_contract",
-        "reason": "Asserts removed private address/model/Hermes directories and mandatory NFS defaults. Portable startup configuration/defaults pass the installed high-level gate."
+        "reason": "Asserts removed private address, model and directory defaults and mandatory NFS defaults. Portable startup configuration/defaults pass the installed high-level gate."
       },
       {
         "check": "test_app.py::test_cleanup_promptly_cancels_stalled_transcription",
