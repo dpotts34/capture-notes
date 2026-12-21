@@ -4,6 +4,76 @@
   const message = document.querySelector("#proposal-message");
   const when = (value) => value ? new Date(value).toLocaleString() : "";
   const humanKind = (kind) => kind.replaceAll("_", " ");
+  let commentAudio = null;
+
+  // Spoken comment, recorded in the page like the capture app's Record screen.
+  function setupCommentRecorder() {
+    const start = document.querySelector("#record-comment");
+    const stop = document.querySelector("#stop-comment");
+    const discard = document.querySelector("#discard-comment");
+    const preview = document.querySelector("#comment-preview");
+    const status = document.querySelector("#comment-recording-status");
+    let recorder = null;
+    let stream = null;
+
+    function show(blob) {
+      if (preview.src) URL.revokeObjectURL(preview.src);
+      preview.removeAttribute("src");
+      preview.hidden = !blob;
+      discard.hidden = !blob;
+      if (blob) preview.src = URL.createObjectURL(blob);
+    }
+
+    start.addEventListener("click", async () => {
+      if (!navigator.mediaDevices?.getUserMedia || !window.MediaRecorder) {
+        status.textContent = "Audio recording is not available in this browser.";
+        return;
+      }
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        const mimeType = ["audio/mp4", "audio/webm"].find((type) => MediaRecorder.isTypeSupported(type));
+        recorder = new MediaRecorder(stream, mimeType ? { mimeType } : undefined);
+        const chunks = [];
+        recorder.addEventListener("dataavailable", (event) => {
+          if (event.data.size) chunks.push(event.data);
+        });
+        recorder.addEventListener("stop", () => {
+          const type = recorder.mimeType || chunks[0]?.type || "audio/mp4";
+          const blob = new Blob(chunks, { type: type.startsWith("audio/") ? type : "audio/mp4" });
+          commentAudio = blob.size ? blob : null;
+          show(commentAudio);
+          status.textContent = commentAudio ? "Spoken comment ready." : "Nothing was recorded.";
+          stream?.getTracks().forEach((track) => track.stop());
+          stream = null;
+          recorder = null;
+          start.disabled = false;
+          stop.disabled = true;
+        });
+        recorder.start();
+        start.disabled = true;
+        stop.disabled = false;
+        status.textContent = "Recording…";
+      } catch (_error) {
+        stream?.getTracks().forEach((track) => track.stop());
+        stream = null;
+        status.textContent = "Could not access the microphone. Check microphone permission and try again.";
+      }
+    });
+    stop.addEventListener("click", () => {
+      if (recorder?.state === "recording") recorder.stop();
+    });
+    discard.addEventListener("click", () => {
+      commentAudio = null;
+      show(null);
+      status.textContent = "";
+    });
+    return () => {
+      commentAudio = null;
+      show(null);
+      status.textContent = "";
+    };
+  }
+  let clearCommentAudio = () => {};
 
   async function loadList() {
     const status = document.querySelector("#proposal-filter").value;
@@ -34,22 +104,48 @@
     return local.toISOString().slice(0, 16);
   }
 
-  function setSessionLink(fieldSelector, linkSelector, value, label) {
+  // Web links always open; other schemes only when the deployment lists them
+  // (an app on the device that opens its own session links).
+  const linkSchemes = fetch("/capture-settings.json")
+    .then((response) => (response.ok ? response.json() : {}))
+    .then((settings) => new Set(["http:", "https:", ...(settings.session_link_schemes || []).map((scheme) => `${scheme}:`)]))
+    .catch(() => new Set(["http:", "https:"]));
+
+  // A session reference opens as a link when its scheme is allowed, and is
+  // always shown with a copy button so it can be opened by hand.
+  async function setSessionLink(fieldSelector, linkSelector, value, label) {
     const field = document.querySelector(fieldSelector);
     const link = document.querySelector(linkSelector);
+    const text = field.querySelector(".session-ref");
+    const copy = field.querySelector(".copy-session");
     field.hidden = true;
+    link.hidden = true;
     link.removeAttribute("href");
     if (!value) return;
+    let allowed = false;
     try {
       const sessionUrl = new URL(value);
-      if (["http:", "https:", "file:"].includes(sessionUrl.protocol)) {
+      if ((await linkSchemes).has(sessionUrl.protocol)) {
         link.href = sessionUrl.href;
         if (label) link.textContent = label;
-        field.hidden = false;
+        link.hidden = false;
+        allowed = true;
       }
     } catch (_) {
-      // Keep non-URL session references visible in the proposal API only.
+      // Not a URL: shown as text only.
     }
+    text.textContent = value;
+    text.hidden = allowed;
+    copy.hidden = !navigator.clipboard;
+    copy.onclick = async () => {
+      try {
+        await navigator.clipboard.writeText(value);
+        copy.textContent = "Copied";
+      } catch (_) {
+        copy.textContent = "Copy failed";
+      }
+    };
+    field.hidden = false;
   }
 
   // One select per list the runner offers; the remembered choice wins, then the
@@ -212,17 +308,19 @@
         if (picked.model) body.set("model", picked.model.value);
         if (picked.effort) body.set("effort", picked.effort.value);
       }
-      const audio = document.querySelector("#proposal-audio").files[0];
-      if (audio) body.set("audio", audio);
+      if (commentAudio) {
+        body.set("audio", commentAudio, `comment.${commentAudio.type.includes("webm") ? "webm" : "m4a"}`);
+      }
       if (action === "approve" && proposal.kind === "reminder" && reminderTime.value) {
         body.set("proposed_at", new Date(reminderTime.value).toISOString());
       }
-      const buttons = form.querySelectorAll("button");
+      const buttons = form.querySelectorAll('button[type="submit"]');
       buttons.forEach((button) => { button.disabled = true; });
       try {
         const result = await fetch(`/v1/proposals/${encodeURIComponent(id)}/decision`, { method: "POST", body });
         if (!result.ok) throw new Error(await result.text() || "Could not save decision.");
         const saved = await result.json();
+        clearCommentAudio();
         if (action === "revise" && saved.proposal_id) {
           location.assign(`/proposals/${encodeURIComponent(saved.proposal_id)}`);
           return;
@@ -244,6 +342,7 @@
     document.querySelector("#proposal-filter").addEventListener("change", () => loadList().catch((error) => { message.textContent = error.message; }));
     loadList().catch((error) => { message.textContent = error.message; });
   } else if (detail) {
+    clearCommentAudio = setupCommentRecorder();
     loadDetail().catch((error) => { message.textContent = error.message; });
   }
 })();

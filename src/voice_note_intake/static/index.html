@@ -11,6 +11,7 @@
   <link rel="apple-touch-icon" href="./capture-icon.svg">
   <link rel="stylesheet" href="./capture.css">
   <title>Capture</title>
+  <script src="./push-target.js" defer></script>
   <script src="./capture.js" defer></script>
 </head>
 <body>
@@ -80,6 +81,13 @@
       </div>
       <p id="empty-state" class="empty">Your captures will appear here.</p>
       <ul id="capture-list" class="capture-list" aria-live="polite"></ul>
+    </section>
+    <section id="notifications" class="outbox" aria-labelledby="notifications-heading" hidden>
+      <p class="eyebrow">THIS DEVICE</p>
+      <h2 id="notifications-heading">Notifications</h2>
+      <p id="notifications-status" class="empty" role="status" aria-live="polite"></p>
+      <button id="notifications-toggle" class="primary" type="button">Turn on notifications</button>
+      <p id="notifications-message" class="message" role="status" aria-live="polite"></p>
     </section>
     <footer id="retention-message">Captures stay on this device for 30 days after completion.</footer>
   </main>

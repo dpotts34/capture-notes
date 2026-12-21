@@ -15,7 +15,7 @@ const STATUS_LABELS = {
 
 let database;
 let retentionDays = 30;
-let pumping = false;
+let pumping = null;
 let threadRefreshAt = 0;
 let recorder = null;
 let recorderStream = null;
@@ -23,6 +23,7 @@ let recordingChunks = [];
 let voiceBlob = null;
 let commentAudioBlob = null;
 let previewUrls = new Map();
+let webPushOffered = false;
 
 function selectedThread(select) {
   return select.value === "new" ? crypto.randomUUID() : select.value;
@@ -174,6 +175,19 @@ function makeExport(capture, field = "audioBlob") {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
+// A notification links to /?capture=<id>: mark that capture, and scroll to it once.
+const requestedCapture = new URLSearchParams(window.location.search).get("capture");
+let requestedCaptureShown = false;
+
+function showRequestedCapture() {
+  if (requestedCaptureShown || !requestedCapture) return;
+  const item = [...document.querySelectorAll("#capture-list [data-request-id]")]
+    .find(candidate => candidate.dataset.requestId === requestedCapture);
+  if (!item) return;
+  requestedCaptureShown = true;
+  item.scrollIntoView({ block: "center" });
+}
+
 async function render() {
   const captures = (await allCaptures()).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   const list = document.querySelector("#capture-list");
@@ -185,6 +199,8 @@ async function render() {
   for (const capture of captures) {
     const item = document.createElement("li");
     item.className = "capture";
+    item.dataset.requestId = capture.requestId;
+    if (capture.requestId === requestedCapture) item.classList.add("capture-requested");
     const top = document.createElement("div");
     top.className = "capture-top";
     const status = document.createElement("span");
@@ -246,6 +262,7 @@ async function render() {
       previewUrls.delete(key);
     }
   }
+  showRequestedCapture();
 }
 
 async function refreshThreads() {
@@ -260,7 +277,7 @@ async function refreshThreads() {
       const options = [new Option("Start a new thread", "new")];
       for (const thread of payload.threads || []) {
         const preview = (thread.preview || "").replace(/\s+/g, " ").slice(0, 46);
-        options.push(new Option(`Continue thread · ${preview || thread.thread_id.slice(0, 8)}`, thread.thread_id));
+        options.push(new Option(preview || thread.thread_id.slice(0, 8), thread.thread_id));
       }
       select.replaceChildren(...options);
       if ([...select.options].some(option => option.value === selected)) select.value = selected;
@@ -319,10 +336,9 @@ async function refreshJob(capture) {
   }
 }
 
-async function pump() {
-  if (pumping) return;
-  pumping = true;
-  try {
+function pump() {
+  if (pumping) return pumping;
+  pumping = (async () => {
     await pruneExpired();
     const captures = await allCaptures();
     await Promise.all(captures.map(async capture => {
@@ -331,9 +347,10 @@ async function pump() {
     }));
     await refreshThreads();
     await render();
-  } finally {
-    pumping = false;
-  }
+  })().finally(() => {
+    pumping = null;
+  });
+  return pumping;
 }
 
 async function saveNewCapture(capture, button, message) {
@@ -341,9 +358,10 @@ async function saveNewCapture(capture, button, message) {
   message.textContent = "Saving on this device…";
   try {
     const activePanel = document.querySelector('[data-panel]:not([hidden])');
+    const requestId = crypto.randomUUID();
     await saveCapture({
       ...capture,
-      requestId: crypto.randomUUID(),
+      requestId,
       threadId: selectedThread(activePanel.querySelector("[data-thread-choice]")),
       createdAt: new Date().toISOString(),
       received: false,
@@ -351,8 +369,13 @@ async function saveNewCapture(capture, button, message) {
       sendError: false,
       completedAt: null,
     });
-    message.textContent = "Saved. Sending when the intake is available.";
+    message.textContent = "Saved on this device. Sending…";
+    if (pumping) await pumping.catch(() => {});
     await pump();
+    const saved = (await allCaptures()).find(item => item.requestId === requestId);
+    message.textContent = saved?.received
+      ? "Sent. Progress is shown under Recent captures."
+      : "Saved on this device. It will send when the intake is reachable.";
   } catch (_error) {
     message.textContent = "Could not save this capture on the device. Please try again.";
   } finally {
@@ -468,6 +491,136 @@ async function refreshProposalBadge() {
   }
 }
 
+function hasUnsentDraft() {
+  return [...document.querySelectorAll("textarea")].some(field => field.value.trim()) ||
+    Boolean(voiceBlob) || Boolean(commentAudioBlob) || recorder !== null;
+}
+
+// A push the app was opened for without a notification click: go to its page once.
+async function openRecordedPushTarget() {
+  if (!window.PushTarget || hasUnsentDraft()) return;
+  try {
+    const target = await PushTarget.read();
+    if (!target) return;
+    await PushTarget.clear(target.url);
+    if (target.url !== window.location.href) window.location.assign(target.url);
+  } catch (_error) {
+    // Opening the notification's page is a convenience; capture keeps working without it.
+  }
+}
+
+const notifications = { registration: null, publicKey: null, subscription: null };
+
+function notificationsSupported() {
+  return "serviceWorker" in navigator && "PushManager" in window && "Notification" in window;
+}
+
+function decodeKey(text) {
+  const padded = text.replace(/-/g, "+").replace(/_/g, "/").padEnd(Math.ceil(text.length / 4) * 4, "=");
+  return Uint8Array.from(atob(padded), character => character.charCodeAt(0));
+}
+
+function sameKey(buffer, expected) {
+  if (!buffer) return true;
+  const actual = new Uint8Array(buffer);
+  return actual.length === expected.length && actual.every((byte, index) => byte === expected[index]);
+}
+
+async function fetchPublicKey() {
+  const response = await fetch("./v1/web-push/public-key", { cache: "no-store" });
+  if (!response.ok) throw new Error("The intake did not provide a notification key");
+  const payload = await response.json();
+  if (typeof payload.public_key !== "string") throw new Error("The intake sent no notification key");
+  notifications.publicKey = payload.public_key;
+  return payload.public_key;
+}
+
+async function sendSubscription(method, subscription) {
+  const response = await fetch("./v1/web-push/subscriptions", {
+    method,
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(method === "POST" ? subscription.toJSON() : { endpoint: subscription.endpoint }),
+  });
+  if (!response.ok) throw new Error("The intake did not accept the change");
+}
+
+async function renderNotifications() {
+  const button = document.querySelector("#notifications-toggle");
+  const status = document.querySelector("#notifications-status");
+  notifications.subscription = await notifications.registration.pushManager.getSubscription();
+  const permission = Notification.permission;
+  button.disabled = permission === "denied";
+  if (permission === "denied") {
+    status.textContent = "Notifications are blocked. Allow them for this app in your device settings.";
+    button.textContent = "Turn on notifications";
+  } else if (permission === "granted" && notifications.subscription) {
+    status.textContent = "Notifications are on for this device.";
+    button.textContent = "Turn off notifications";
+  } else {
+    status.textContent = "Notifications are off for this device.";
+    button.textContent = "Turn on notifications";
+  }
+}
+
+async function enableNotifications() {
+  // Ask first and synchronously from the tap; iOS only shows the prompt for a user gesture.
+  const permission = Notification.permission === "granted" ? "granted" : await Notification.requestPermission();
+  if (permission !== "granted") return;
+  const key = decodeKey(notifications.publicKey || await fetchPublicKey());
+  const manager = notifications.registration.pushManager;
+  let subscription = await manager.getSubscription();
+  if (subscription && !sameKey(subscription.options?.applicationServerKey, key)) {
+    await subscription.unsubscribe();
+    subscription = null;
+  }
+  if (!subscription) subscription = await manager.subscribe({ userVisibleOnly: true, applicationServerKey: key });
+  try {
+    await sendSubscription("POST", subscription);
+  } catch (error) {
+    await subscription.unsubscribe();
+    throw error;
+  }
+}
+
+async function disableNotifications() {
+  const subscription = notifications.subscription || await notifications.registration.pushManager.getSubscription();
+  if (!subscription) return;
+  await sendSubscription("DELETE", subscription);
+  await subscription.unsubscribe();
+}
+
+async function toggleNotifications() {
+  const button = document.querySelector("#notifications-toggle");
+  const message = document.querySelector("#notifications-message");
+  const turningOff = Boolean(notifications.subscription) && Notification.permission === "granted";
+  button.disabled = true;
+  message.textContent = "";
+  try {
+    if (turningOff) await disableNotifications();
+    else await enableNotifications();
+  } catch (error) {
+    message.textContent = `Could not ${turningOff ? "turn off" : "turn on"} notifications: ${error.message}`;
+  }
+  await renderNotifications();
+}
+
+async function startNotifications() {
+  const section = document.querySelector("#notifications");
+  try {
+    notifications.registration = await navigator.serviceWorker.ready;
+    section.hidden = false;
+    document.querySelector("#notifications-toggle").addEventListener("click", toggleNotifications);
+    await renderNotifications();
+    if (notifications.subscription && Notification.permission === "granted") {
+      // Re-sending is idempotent and restores a subscription the intake dropped.
+      await sendSubscription("POST", notifications.subscription).catch(() => {});
+    }
+    fetchPublicKey().catch(() => {});
+  } catch (_error) {
+    section.hidden = true;
+  }
+}
+
 async function start() {
   document.querySelector("#send-capture").addEventListener("click", submitCapture);
   document.querySelector("#send-recording").addEventListener("click", submitVoice);
@@ -492,12 +645,14 @@ async function start() {
     document.querySelector("#forwarded-text").value = handoffText;
     showScreen("forward");
   }
+  await openRecordedPushTarget();
   database = await openDatabase();
   try {
     const response = await fetch("./capture-settings.json", { cache: "no-store" });
     if (response.ok) {
       const settings = await response.json();
       if (Number.isInteger(settings.retention_days) && settings.retention_days > 0) retentionDays = settings.retention_days;
+      webPushOffered = settings.web_push === true;
     }
     document.querySelector("#retention-message").textContent =
       `Captures stay on this device for ${retentionDays} days after completion.`;
@@ -510,10 +665,14 @@ async function start() {
   window.setInterval(refreshProposalBadge, 30_000);
   window.addEventListener("focus", refreshProposalBadge);
   document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "visible") refreshProposalBadge();
+    if (document.visibilityState === "visible") {
+      refreshProposalBadge();
+      openRecordedPushTarget();
+    }
   });
   window.addEventListener("online", pump);
   if ("serviceWorker" in navigator) navigator.serviceWorker.register("./service-worker.js", { scope: "./" }).catch(() => {});
+  if (webPushOffered && notificationsSupported()) startNotifications();
 }
 
 start().catch(error => {

@@ -1465,9 +1465,7 @@ async def test_browser_approve_without_a_runner_plugin_records_the_decision(
 
 
 @pytest.mark.asyncio
-async def test_browser_links_only_web_and_file_session_references(
-    available_config, monkeypatch
-):
+async def test_browser_links_only_web_session_references(available_config, monkeypatch):
     playwright_api = pytest.importorskip("playwright.async_api")
     async with intake_with(
         available_config,
@@ -1492,7 +1490,7 @@ async def test_browser_links_only_web_and_file_session_references(
                     ("workbench://session/1", False),
                     ("not a url", False),
                     ("https://sessions.example.invalid/run/1", True),
-                    ("file:///tmp/session-1.log", True),
+                    ("file:///tmp/session-1.log", False),
                 ):
                     store.report_proposal_run(
                         proposal["proposal_id"],
@@ -1792,7 +1790,9 @@ async def test_browser_badge_past_filter_and_expired_reminder_approval(
                     proposals_link = page.get_by_role("link", name="Proposals 1")
                     await proposals_link.wait_for()
                     await page.wait_for_timeout(700)
-                    assert await page.locator('.topbar a[href="/proposals"]').count() == 1
+                    assert (
+                        await page.locator('.topbar a[href="/proposals"]').count() == 1
+                    )
                     assert await proposals_link.get_attribute("href") == "/proposals"
                     await proposals_link.click()
                     await page.get_by_role("heading", name="Proposals").wait_for()

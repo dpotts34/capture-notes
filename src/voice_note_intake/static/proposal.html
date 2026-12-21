@@ -20,9 +20,13 @@
       <p id="note-path-field" hidden>Vault note: <code id="note-path"></code></p>
       <p id="proposer-session-field" hidden>
         <a id="proposer-session-link" target="_blank" rel="noopener noreferrer">Open proposer session</a>
+        <code class="session-ref" hidden></code>
+        <button class="copy-session" type="button" hidden>Copy session reference</button>
       </p>
       <p id="runner-session-field" hidden>
         <a id="runner-session-link" target="_blank" rel="noopener noreferrer">Open run session</a>
+        <code class="session-ref" hidden></code>
+        <button class="copy-session" type="button" hidden>Copy session reference</button>
       </p>
       <p id="result-field" hidden>
         <a id="result-link">Open result note</a>
@@ -37,8 +41,14 @@
         <p id="runner-choice-message" role="status" hidden></p>
         <label for="proposal-comment">Comment (optional)</label>
         <textarea id="proposal-comment" name="comment" rows="3"></textarea>
-        <label for="proposal-audio">Or record a spoken comment</label>
-        <input id="proposal-audio" name="audio" type="file" accept="audio/*" capture="user">
+        <p class="field-label">Or speak your comment</p>
+        <div class="actions recorder">
+          <button id="record-comment" type="button">Record spoken comment</button>
+          <button id="stop-comment" type="button" disabled>Stop</button>
+          <button id="discard-comment" type="button" hidden>Remove recording</button>
+        </div>
+        <audio id="comment-preview" controls hidden></audio>
+        <p id="comment-recording-status" role="status" aria-live="polite"></p>
         <div class="actions">
           <button id="approve-plain" type="submit" name="action" value="approve" hidden>Approve</button>
           <button id="skip-proposal" type="submit" name="action" value="skip">Skip</button>

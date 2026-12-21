@@ -31,12 +31,19 @@ def add_capture_routes(app: web.Application, config: Config) -> None:
         return web.FileResponse(STATIC / name, headers=headers)
 
     async def settings(_request: web.Request) -> web.Response:
-        return web.json_response({"retention_days": config.capture_retention_days})
+        return web.json_response(
+            {
+                "retention_days": config.capture_retention_days,
+                "web_push": config.web_push_enabled,
+                "session_link_schemes": list(config.session_link_schemes),
+            }
+        )
 
     app.router.add_get("/", index)
     for name in (
         "capture.css",
         "capture.js",
+        "push-target.js",
         "manifest.webmanifest",
         "service-worker.js",
         "capture-icon.svg",

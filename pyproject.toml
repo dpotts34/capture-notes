@@ -6,12 +6,17 @@ readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md"]
 requires-python = ">=3.13"
-dependencies = ["aiohttp>=3.11,<4", "PyYAML>=6,<7", "markdown-it-py>=3,<5"]
+dependencies = [
+    "aiohttp>=3.11,<4",
+    "PyYAML>=6,<7",
+    "markdown-it-py>=3,<5",
+    "pywebpush>=2.0,<3",
+]
 
 [project.urls]
-Repository = "https://github.com/dpotts34/local-voice-notes"
-Documentation = "https://github.com/dpotts34/local-voice-notes/blob/main/docs/quick-start.md"
-Issues = "https://github.com/dpotts34/local-voice-notes/issues"
+Repository = "https://github.com/dpotts34/capture-notes"
+Documentation = "https://github.com/dpotts34/capture-notes/blob/main/docs/quick-start.md"
+Issues = "https://github.com/dpotts34/capture-notes/issues"
 
 [project.scripts]
 voice-note-intake = "voice_note_intake.main:main"

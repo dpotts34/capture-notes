@@ -321,6 +321,41 @@ class JobStore:
                     created_at TEXT NOT NULL
                 )
             """)
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS push_subscriptions (
+                    endpoint TEXT PRIMARY KEY,
+                    p256dh TEXT NOT NULL,
+                    auth TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+            """)
+
+    def upsert_push_subscription(self, endpoint: str, p256dh: str, auth: str) -> None:
+        now = datetime.now(UTC).isoformat()
+        with closing(self._connect()) as db, db:
+            db.execute(
+                "INSERT INTO push_subscriptions (endpoint, p256dh, auth, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?) ON CONFLICT(endpoint) DO UPDATE SET "
+                "p256dh = excluded.p256dh, auth = excluded.auth, "
+                "updated_at = excluded.updated_at",
+                (endpoint, p256dh, auth, now, now),
+            )
+
+    def delete_push_subscription(self, endpoint: str) -> bool:
+        with closing(self._connect()) as db, db:
+            cursor = db.execute(
+                "DELETE FROM push_subscriptions WHERE endpoint = ?", (endpoint,)
+            )
+        return cursor.rowcount == 1
+
+    def list_push_subscriptions(self) -> list[dict[str, str]]:
+        with closing(self._connect()) as db:
+            rows = db.execute(
+                "SELECT endpoint, p256dh, auth FROM push_subscriptions "
+                "ORDER BY created_at, endpoint"
+            ).fetchall()
+        return [dict(row) for row in rows]
 
     @staticmethod
     def _migrate_legacy_preferences(db: sqlite3.Connection) -> None:

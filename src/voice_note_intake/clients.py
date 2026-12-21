@@ -14,6 +14,15 @@ import aiohttp
 
 from .config import Config
 from .note_action import InvalidNoteAction, NoteAction, parse_note_action
+from .web_push import PushMessage, WebPushSender
+
+# Push services accept roughly 4 KiB of encrypted payload; keep the body well inside it.
+PUSH_BODY_CHARACTERS = 300
+
+
+def capture_path(request_id: str) -> str:
+    """App-relative page that shows one capture."""
+    return f"/?capture={request_id}"
 
 NOTE_SCHEMA = {
     "type": "object",
@@ -79,6 +88,7 @@ class ExternalClients:
     def __init__(self, config: Config):
         self.config = config
         self.session: aiohttp.ClientSession | None = None
+        self.web_push: WebPushSender | None = None
 
     async def __aenter__(self) -> "ExternalClients":
         timeout = aiohttp.ClientTimeout(
@@ -595,6 +605,16 @@ class ExternalClients:
                 f"voice-note-intake\0{notification_nonce}\0{status}\0{request_id}".encode()
             ).hexdigest()
         )
+        details = [summary, note_path]
+        pushed = await self._push(
+            identity,
+            title,
+            " ".join(item for item in details if item)
+            or ("Your capture is ready." if status == "completed" else "Your capture could not be processed."),
+            capture_path(request_id),
+        )
+        if pushed:
+            return pushed
         history_url = self.config.ntfy_url.rstrip("/") + "/json"
         async with self._session().get(
             history_url, params={"poll": "1", "since": "all"}
@@ -645,18 +665,27 @@ class ExternalClients:
             "vni-proposal-"
             + hashlib.sha256(proposal["proposal_id"].encode()).hexdigest()
         )
+        pushed = await self._push(
+            identity,
+            title,
+            message,
+            f"/proposals/{proposal['proposal_id']}",
+        )
+        if pushed:
+            return pushed
         return await self._notify_app_event(identity, title, message, click_url, "high")
 
     async def notify_proposer_failure(self, request_id: str, click_url: str) -> str:
         identity = (
             "vni-proposer-failed-" + hashlib.sha256(request_id.encode()).hexdigest()
         )
+        title = "Capture proposer failed"
+        message = f"The proposer could not process capture {request_id}."
+        pushed = await self._push(identity, title, message, capture_path(request_id))
+        if pushed:
+            return pushed
         return await self._notify_app_event(
-            identity,
-            "Capture proposer failed",
-            f"The proposer could not process capture {request_id}.",
-            click_url,
-            "high",
+            identity, title, message, click_url, "high"
         )
 
     async def notify_proposal_run(self, proposal: dict, click_url: str) -> str:
@@ -672,6 +701,11 @@ class ExternalClients:
                 f"{proposal['reason']}\n\n"
                 f"{proposal.get('run_error') or 'The runner failed.'}"
             )
+        pushed = await self._push(
+            identity, title, message, f"/proposals/{proposal['proposal_id']}"
+        )
+        if pushed:
+            return pushed
         return await self._notify_app_event(identity, title, message, click_url, "high")
 
     async def notify_reminder(self, proposal: dict, source_url: str) -> str:
@@ -679,13 +713,30 @@ class ExternalClients:
             "vni-reminder-"
             + hashlib.sha256(proposal["proposal_id"].encode()).hexdigest()
         )
-        return await self._notify_app_event(
-            identity,
-            "Reminder",
-            f"{proposal['content']}\n\nSource: {source_url}",
-            source_url,
-            "default",
+        title = "Reminder"
+        message = f"{proposal['content']}\n\nSource: {source_url}"
+        pushed = await self._push(
+            identity, title, proposal["content"], f"/proposals/{proposal['proposal_id']}"
         )
+        if pushed:
+            return pushed
+        return await self._notify_app_event(
+            identity, title, message, source_url, "default"
+        )
+
+    async def _push(
+        self, identity: str, title: str, message: str, path: str
+    ) -> str | None:
+        """Send a Web Push to every subscription; None means use ntfy instead."""
+        if self.web_push is None:
+            return None
+        body = " ".join(message.split())
+        if len(body) > PUSH_BODY_CHARACTERS:
+            body = body[: PUSH_BODY_CHARACTERS - 1].rstrip() + "…"
+        delivered = await self.web_push.send(
+            self._session(), PushMessage(title, body, path, identity)
+        )
+        return f"web-push:{identity}" if delivered else None
 
     async def _notify_app_event(
         self, identity: str, title: str, message: str, click_url: str, priority: str

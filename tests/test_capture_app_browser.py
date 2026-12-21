@@ -64,7 +64,7 @@ async def fake_services():
 
 
 @pytest.mark.asyncio
-async def test_proposal_page_links_to_proposer_session(available_config, monkeypatch):
+async def test_proposal_page_shows_file_session_reference_as_text(available_config, monkeypatch):
     import voice_note_intake.main as main_module
     from voice_note_intake.api import STORE_KEY
     from voice_note_intake.main import create_app
@@ -103,9 +103,162 @@ async def test_proposal_page_links_to_proposer_session(available_config, monkeyp
                 await page.goto(
                     str(server.make_url(f"/proposals/{proposal['proposal_id']}"))
                 )
-                session_link = page.get_by_role("link", name="Open proposer session")
-                await session_link.wait_for()
-                assert await session_link.get_attribute("href") == session_ref
+                # Browsers never open file: links from a web page, so the
+                # reference is shown as copyable text instead of a dead link.
+                field = page.locator("#proposer-session-field")
+                await field.wait_for()
+                reference = field.locator(".session-ref")
+                assert await reference.text_content() == session_ref
+                assert await reference.is_visible()
+                assert not await page.get_by_role(
+                    "link", name="Open proposer session"
+                ).is_visible()
+        finally:
+            await browser.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("schemes", [(), ("myapp",)])
+async def test_proposal_page_opens_app_session_links_only_when_configured(
+    available_config, monkeypatch, schemes
+):
+    import voice_note_intake.main as main_module
+    from voice_note_intake.api import STORE_KEY
+    from voice_note_intake.main import create_app
+
+    class IdleProposer:
+        def propose(self, _capture):
+            return []
+
+    monkeypatch.setattr(main_module, "create_proposer", lambda _config: IdleProposer())
+    app = create_app(replace(available_config, session_link_schemes=schemes))
+    store = app[STORE_KEY]
+    session_ref = "myapp://agent?session=abc123"
+    proposal = store.create_proposals(
+        "37c1f5bb-5f12-4a4b-b760-0e451d324c52",
+        [
+            {
+                "kind": "research_note",
+                "reason": "Explore the related idea.",
+                "content": "Research the idea.\nQuestions for you:\n- Which model?",
+                "proposed_at": None,
+                "proposer_session_ref": session_ref,
+            }
+        ],
+    )[0]
+    store.mark_proposal_notified(proposal["proposal_id"], "test-notification")
+
+    async with async_playwright() as playwright:
+        executable = Path(playwright.chromium.executable_path)
+        if not executable.is_file():
+            pytest.skip("Playwright Chromium is not installed")
+        browser = await playwright.chromium.launch()
+        try:
+            async with TestServer(app) as server:
+                page = await browser.new_page()
+                await page.goto(
+                    str(server.make_url(f"/proposals/{proposal['proposal_id']}"))
+                )
+                field = page.locator("#proposer-session-field")
+                await field.wait_for()
+                link = page.get_by_role("link", name="Open proposer session")
+                reference = field.locator(".session-ref")
+                if schemes:
+                    assert await link.get_attribute("href") == session_ref
+                    assert not await reference.is_visible()
+                else:
+                    assert not await link.is_visible()
+                    assert await reference.text_content() == session_ref
+                    assert await reference.is_visible()
+                text = await page.locator("#proposal-text").inner_text()
+                assert "Questions for you:\n- Which model?" in text
+        finally:
+            await browser.close()
+
+
+@pytest.mark.asyncio
+async def test_proposal_page_records_a_spoken_comment(available_config, monkeypatch):
+    import sqlite3
+
+    import voice_note_intake.main as main_module
+    from voice_note_intake.api import STORE_KEY
+    from voice_note_intake.main import create_app
+
+    class IdleProposer:
+        def propose(self, _capture):
+            return []
+
+    monkeypatch.setattr(main_module, "create_proposer", lambda _config: IdleProposer())
+    async with async_playwright() as playwright:
+        executable = Path(playwright.chromium.executable_path)
+        if not executable.is_file():
+            pytest.skip("Playwright Chromium is not installed")
+        browser = await playwright.chromium.launch(
+            args=[
+                "--use-fake-device-for-media-stream",
+                "--use-fake-ui-for-media-stream",
+            ]
+        )
+        try:
+            remote = await fake_services()
+            async with TestServer(remote) as fake_server:
+                config = replace(
+                    available_config,
+                    asr_url=str(fake_server.make_url("/asr")),
+                    llm_url=str(fake_server.make_url("/llm")),
+                    ntfy_url=str(fake_server.make_url("/ntfy")),
+                )
+                app = create_app(config)
+                store = app[STORE_KEY]
+                proposal = store.create_proposals(
+                    "27c1f5bb-5f12-4a4b-b760-0e451d324c52",
+                    [
+                        {
+                            "kind": "research_note",
+                            "reason": "Explore the related idea.",
+                            "content": "Research the idea.",
+                            "proposed_at": None,
+                        }
+                    ],
+                )[0]
+                store.mark_proposal_notified(
+                    proposal["proposal_id"], "test-notification"
+                )
+                async with TestServer(app) as server:
+                    page = await browser.new_page()
+                    await page.goto(
+                        str(server.make_url(f"/proposals/{proposal['proposal_id']}"))
+                    )
+                    record = page.get_by_role("button", name="Record spoken comment")
+                    await record.wait_for()
+                    assert await page.locator('input[type="file"]').count() == 0
+                    await record.click()
+                    await page.get_by_text("Recording…").wait_for()
+                    await page.wait_for_timeout(700)
+                    await page.get_by_role("button", name="Stop").click()
+                    await page.get_by_text("Spoken comment ready.").wait_for()
+                    assert await page.locator("#comment-preview").is_visible()
+                    await page.get_by_role("button", name="Skip").click()
+                    await page.get_by_text("Decision saved.").wait_for(timeout=15000)
+                    assert await page.get_by_text("Spoken comment ready.").count() == 0
+
+                db = sqlite3.connect(store.path)
+                try:
+                    rows = db.execute(
+                        "SELECT comment_type, audio_path FROM proposal_comments "
+                        "WHERE proposal_id = ?",
+                        (proposal["proposal_id"],),
+                    ).fetchall()
+                    status = db.execute(
+                        "SELECT status FROM proposals WHERE proposal_id = ?",
+                        (proposal["proposal_id"],),
+                    ).fetchone()[0]
+                finally:
+                    db.close()
+                assert status == "skipped"
+                assert len(rows) == 1
+                assert rows[0][0] != "typed"
+                assert rows[0][1]
         finally:
             await browser.close()
 
@@ -158,6 +311,11 @@ async def test_capture_app_type_outbox_threads_retention_and_export(available_co
                     await page.get_by_label("Your note").fill(first_text)
                     await page.get_by_role("button", name="Send note").click()
                     first_item = page.locator(".capture").filter(has_text=first_text)
+                    await (
+                        page.locator("#compose-message")
+                        .get_by_text("Sent.", exact=False)
+                        .wait_for(timeout=10000)
+                    )
                     await first_item.get_by_text("Done", exact=True).wait_for(
                         timeout=20000
                     )
@@ -185,6 +343,13 @@ async def test_capture_app_type_outbox_threads_retention_and_export(available_co
                         "Waiting to send", exact=True
                     ).wait_for(timeout=10000)
                     await page.get_by_text("1 waiting", exact=True).wait_for()
+                    await (
+                        page.locator("#compose-message")
+                        .get_by_text(
+                            "It will send when the intake is reachable.", exact=False
+                        )
+                        .wait_for(timeout=10000)
+                    )
                     await page.unroute("**/v1/voice-notes", fail_upload)
                     await second_item.get_by_text("Done", exact=True).wait_for(
                         timeout=20000

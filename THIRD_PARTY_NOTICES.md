@@ -36,7 +36,7 @@ SOFTWARE.
 
 Intake package contains the project's Python modules, the capture app's HTML, CSS, JavaScript, web manifest and SVG icon (all original project work, with no bundled third-party code or fonts), and package metadata. No dependencies, Python, build tools, or test frameworks bundled. Proxies and checks use the standard library. Proxies call your FFmpeg installation. Project Apache-2.0 does not relicense external software.
 
-Audited versions, not locked future installs. Requires `aiohttp>=3.11,<4`, `PyYAML>=6,<7`, `markdown-it-py>=3,<5`, Python `>=3.13`.
+Audited versions, not locked future installs. Requires `aiohttp>=3.11,<4`, `PyYAML>=6,<7`, `markdown-it-py>=3,<5`, `pywebpush>=2,<3` (Web Push), Python `>=3.13`.
 
 ### Separately installed runtime packages
 
@@ -56,6 +56,16 @@ Copyright text is upstream's. Author/maintainer names do not replace missing not
 | [propcache](https://github.com/aio-libs/propcache) | 0.5.4 | Apache-2.0; NOTICE: `Copyright 2016-2021, Andrew Svetlov and aio-libs team`.[17] |
 | [idna](https://github.com/kjd/idna) | 3.20 | BSD-3-Clause; `Copyright (c) 2013-2026, Kim Davies and contributors.`[8] |
 | [mdurl](https://github.com/executablebooks/mdurl) | 0.1.2 | MIT; `Copyright (c) 2015 Vitaly Puzrin, Alex Kocharin.`; `Copyright (c) 2021 Taneli Hukkinen`; Node/Joyent notice below.[11] |
+| [pywebpush](https://github.com/web-push-libs/pywebpush), direct | 2.5.0 | MPL-2.0; used unmodified for Web Push. Retain its license file. |
+| [py-vapid](https://github.com/mozilla-services/vapid) | 1.9.6 | MPL-2.0; used unmodified through pywebpush. Retain its license file. |
+| [http-ece](https://github.com/web-push-libs/encrypted-content-encoding) | 1.2.3 | MIT; retain the notice in its license file. |
+| [cryptography](https://github.com/pyca/cryptography) | 51.0.1 | Apache-2.0 OR BSD-3-Clause; retain the notice in the license file you choose. |
+| [requests](https://github.com/psf/requests) | 2.34.2 | Apache-2.0; NOTICE: `Copyright 2019 Kenneth Reitz`. |
+| [urllib3](https://github.com/urllib3/urllib3) | 2.8.1 | MIT; retain the notice in its license file. |
+| [certifi](https://github.com/certifi/python-certifi) | 2026.11.20 | MPL-2.0; retain its license file. |
+| [charset-normalizer](https://github.com/jawah/charset_normalizer) | 3.5.3 | MIT; retain the notice in its license file. |
+| [cffi](https://github.com/python-cffi/cffi) | 2.1.1 | MIT-0; retain the notice in its license file. |
+| [pycparser](https://github.com/eliben/pycparser) | 3.12 | BSD-3-Clause; retain the notice in its license file. |
 
 #### Code included in external packages
 
@@ -104,7 +114,7 @@ If you redistribute dependencies, tools or Python:
 - Apache-2.0: provide the license, retain applicable source attribution and NOTICE content, and prominently mark changes. yarl and propcache each have a NOTICE.[25][17]
 - BSD: retain/reproduce copyright, conditions and disclaimers. BSD-3-Clause also prohibits unapproved endorsement.[8][18]
 - PSF/Python historical terms: retain applicable agreements and copyright notices. Include the required brief summary of changes to derivative Python material.[1][26]
-- MPL-2.0/pathspec: covered source stays under MPL with access to notices and the license. Executable distribution requires corresponding covered source and instructions to obtain it. Using pathspec does not make project files MPL-covered.[15]
+- MPL-2.0 (pywebpush, py-vapid, certifi, pathspec): covered source stays under MPL with access to notices and the license. Executable distribution requires corresponding covered source and instructions to obtain it. Using pathspec does not make project files MPL-covered.[15]
 
 Not a full upstream-file or binary audit. Not legal advice. No dependency/tool relicensing.
 

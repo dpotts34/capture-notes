@@ -39,6 +39,18 @@ def test_config_rejects_invalid_capture_retention(monkeypatch, value: str):
         Config.from_env()
 
 
+def test_config_reads_session_link_schemes(monkeypatch):
+    monkeypatch.setenv("VOICE_SESSION_LINK_SCHEMES", " MyApp: ,other-app,myapp")
+    assert Config.from_env().session_link_schemes == ("myapp", "other-app")
+
+
+@pytest.mark.parametrize("value", ["javascript", "data", "1app", "my app"])
+def test_config_rejects_unsafe_session_link_schemes(monkeypatch, value: str):
+    monkeypatch.setenv("VOICE_SESSION_LINK_SCHEMES", value)
+    with pytest.raises(ValueError, match="VOICE_SESSION_LINK_SCHEMES"):
+        Config.from_env()
+
+
 def test_config_accepts_custom_capture_folders(monkeypatch, tmp_path: Path):
     monkeypatch.setenv("VOICE_INBOX", "Captures")
     monkeypatch.setenv("VOICE_THREADS", "Threads")

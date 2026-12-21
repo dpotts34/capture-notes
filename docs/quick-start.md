@@ -11,8 +11,8 @@ Default tests use local substitutes, no GPU. Real-inference tests still receive 
 Install Git, curl, Python 3.13+, and [uv](https://docs.astral.sh/uv/getting-started/installation/). Install outside source. No system Python changes, service installation, or `ensurepip` needed.
 
 ```sh
-git clone https://github.com/dpotts34/local-voice-notes.git
-cd local-voice-notes
+git clone https://github.com/dpotts34/capture-notes.git
+cd capture-notes
 SOURCE_DIR="$(pwd -P)"
 uv venv --python python3.13 "$HOME/.local/venvs/voice-note-intake"
 uv pip install --python "$HOME/.local/venvs/voice-note-intake/bin/python" "$SOURCE_DIR"
@@ -81,9 +81,37 @@ Browsers expose recording, clipboard reading, service workers and `crypto.random
 
 The `/proposals` page, linked from the app once proposals are enabled, lists [proposals](#proposals).
 
+### Push notifications
+
+By default every notification goes through ntfy. With Web Push on, these are pushed to the installed capture app instead, so tapping one opens the app (iOS 16.4 and later, installed to the home screen) rather than a browser tab: finished and failed captures, new proposals, finished and failed proposal runs, proposer failures, and reminders. Other alerts, such as the vault lint report, stay on ntfy.
+
+```bash
+VOICE_WEB_PUSH_ENABLED=true
+VOICE_WEB_PUSH_SUBJECT=mailto:you@example.invalid   # or https://example.invalid; required when enabled
+# VOICE_WEB_PUSH_KEY_FILE=/absolute/path/web-push-vapid.pem   # default: web-push-vapid.pem in VOICE_STATE_DIR
+```
+
+Web Push is off unless `VOICE_WEB_PUSH_ENABLED` is true. The subject tells push services who operates the server. It must be `mailto:you@example.invalid` or an `https://` host name alone (`https://example.invalid`): no port, path, query or trailing slash, because the VAPID signing library rejects anything else and every push would fail. On first start intake creates a VAPID key pair in the key file with mode `0600`, and refuses to start if an existing key file is accessible by group or others. Keep it, and the state directory, private and backed up: a new key pair means every device has to turn notifications on again.
+
+Open the capture app from the home screen and choose **Turn on notifications**. The control appears only when the browser can receive push (on iOS, only in the installed app) and Web Push is enabled on the server. The permission prompt appears when you tap it. **Turn off notifications** removes the subscription. Each device subscribes separately, and every subscription receives every push.
+
+Intake sends one encrypted push per subscription containing a title, a short body and the page to open (the capture's entry under Recent captures, or the proposal page for proposals, run results and reminders; a finished run's page links to the result). A subscription that the push service reports gone (404 or 410) is deleted. When there are no subscriptions, or every push fails, the notification goes to ntfy as before, so nothing is lost.
+
+iOS sometimes opens the app's start page, or only brings an open app forward, instead of handling the tap. The service worker therefore records the page of the latest push, and the app opens it on launch if it has not been visited yet (for up to 30 minutes, and never while there is unsent text on screen).
+
+Subscriptions are served by these endpoints, which exist only when Web Push is enabled:
+
+| Request | Meaning |
+| --- | --- |
+| `GET /v1/web-push/public-key` | `{"public_key": "..."}`, the VAPID public key (`applicationServerKey`). |
+| `POST /v1/web-push/subscriptions` | Store a browser `PushSubscription` JSON (`endpoint` over `https`, `keys.p256dh`, `keys.auth`). Repeating it for the same endpoint replaces the keys. |
+| `DELETE /v1/web-push/subscriptions` | Body `{"endpoint": "..."}`. Removes the subscription; unknown endpoints are fine. |
+
+Intake sends pushes to whatever endpoint a subscription names, so the usual [exposure warning](#configure-and-start) applies.
+
 ## Proposals
 
-An optional proposer plugin can inspect each completed capture once and suggest follow-up work. Proposals are stored in the job database, announced through ntfy, and reviewed at `/proposals`. With no proposer factory configured, proposal routes and notifications are off, and `VOICE_PROPOSALS_ENABLED=false` also stops automatic and manual runs.
+An optional proposer plugin can inspect each completed capture once and suggest follow-up work. Proposals are stored in the job database, announced through ntfy (or [Web Push](#push-notifications)), and reviewed at `/proposals`. With no proposer factory configured, proposal routes and notifications are off, and `VOICE_PROPOSALS_ENABLED=false` also stops automatic and manual runs.
 
 Set `VOICE_PROPOSER_FACTORY=module:callable`. The module must be importable in the service environment, and runs as trusted code with the service's permissions. Intake calls `callable(config=config)` once at startup; it must return an object with `propose(capture)`. `propose` can be a plain function (intake runs it in a worker thread) or `async def`.
 
@@ -103,7 +131,7 @@ Return a list (or `None`/empty for no proposals). Each item is a dict or a `voic
 - `kind`: `research_note`, `learning_material`, `project_update`, or `reminder`.
 - `reason` and `content`: non-empty text.
 - `proposed_at`: required for `reminder`, an ISO timestamp with a time zone; not allowed for other kinds.
-- `proposer_session_ref`: optional text, such as an ID or link for the session that produced the proposal. It is linked from the proposal page.
+- `proposer_session_ref`: optional text, such as an ID or link for the session that produced the proposal. The proposal page shows it like a run's `session_ref` (below).
 
 An invalid return value fails that automatic proposer run, and intake sends a failure notification. A pending proposal can be revised with an owner comment (typed or recorded). Intake then calls `propose` again with `proposal_comment` set and `proposal_history` filled in; it must return exactly one draft, which replaces the proposal.
 
@@ -170,7 +198,7 @@ Whatever does the work reports back with an HTTP `POST` to `options["report_url"
 | `status` | `done` or `failed`. `started` is also accepted while the run is going, to record `session_ref` without finishing it. |
 | `result_note_path` | Required with `done`: the vault-relative path of the note the run wrote or updated. It must use `/`, end in `.md`, contain no hidden or `..` parts and no symlinks, and exist in the vault. |
 | `error` | Required with `failed`: why the run failed (kept to 2000 characters). |
-| `session_ref` | Optional, sent with `started`: text that identifies the run's session. The proposal page links it when it is an `http:`, `https:`, or `file:` URL; any other text is only in the API. |
+| `session_ref` | Optional, sent with `started`: text that identifies the run's session. The proposal page links it when it is an `http:` or `https:` URL, or uses a scheme listed in `VOICE_SESSION_LINK_SCHEMES` (comma-separated, for an app on the phone that opens its own session links, e.g. `myapp`); otherwise it shows the text with a copy button. |
 
 ```sh
 curl --fail-with-body -X POST "$REPORT_URL" \

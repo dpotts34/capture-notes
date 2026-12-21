@@ -14,6 +14,7 @@ from .config import Config
 from .store import JobStore
 from .mounts import archive_available
 from .proposal_api import add_proposal_routes
+from .push_api import add_push_routes
 from .proposal_runs import ProposalNoteIndex, ProposalRunner
 from .proposals import (
     ProposalScheduler,
@@ -25,6 +26,7 @@ from .spool import open_private_directory, private_directory_available
 from .worker import Worker
 from .writer import InboxWriter
 from .vault_sync import create_vault_sync
+from .web_push import WebPushSender, load_or_create_vapid
 
 CLIENTS_KEY = web.AppKey("clients", ExternalClients)
 WORKER_KEY = web.AppKey("worker", Worker)
@@ -139,6 +141,12 @@ def create_app(
     app = create_api(config, store)
     add_capture_routes(app, config)
     clients = ExternalClients(config)
+    if config.web_push_enabled:
+        sender = WebPushSender(
+            config, store, load_or_create_vapid(config.web_push_key_path)
+        )
+        clients.web_push = sender
+        add_push_routes(app, store, sender)
     runner = create_runner(config) if proposer is not None else None
     note_index = ProposalNoteIndex(config, store, InboxWriter(config), syncer)
     proposal_service = ProposalService(config, store, clients, proposer, clock=clock)

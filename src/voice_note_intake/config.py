@@ -1,9 +1,17 @@
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path, PurePath
 from urllib.parse import urlsplit
+
+
+# The VAPID library rejects any other form of the subject, and then every push fails.
+_WEB_PUSH_SUBJECT = re.compile(
+    r"mailto:[^@\s]+@(localhost|[\w%-]+(\.[\w%-]+)+)|https://(localhost|[\w-]+(\.[\w-]+)+)",
+    re.IGNORECASE,
+)
 
 
 def _env_path(name: str, default: str) -> Path:
@@ -63,6 +71,14 @@ class Config:
     proposals_enabled: bool = True
     proposal_run_stale_seconds: int = 3600
     proposal_expiry_days: int = 14
+    web_push_enabled: bool = False
+    web_push_subject: str | None = None
+    web_push_key_file: Path | None = None
+    session_link_schemes: tuple[str, ...] = ()
+
+    @property
+    def web_push_key_path(self) -> Path:
+        return self.web_push_key_file or self.state_dir / "web-push-vapid.pem"
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -100,6 +116,26 @@ class Config:
             ) from error
         if retention_days < 1:
             raise ValueError("VOICE_CAPTURE_RETENTION_DAYS must be at least 1")
+        session_link_schemes = tuple(
+            dict.fromkeys(
+                scheme.strip().lower().removesuffix(":")
+                for scheme in os.environ.get("VOICE_SESSION_LINK_SCHEMES", "").split(
+                    ","
+                )
+                if scheme.strip()
+            )
+        )
+        for scheme in session_link_schemes:
+            if not re.fullmatch(r"[a-z][a-z0-9+.-]*", scheme) or scheme in {
+                "javascript",
+                "data",
+                "vbscript",
+                "blob",
+            }:
+                raise ValueError(
+                    "VOICE_SESSION_LINK_SCHEMES must list URL schemes such as myapp; "
+                    f"{scheme!r} is not allowed"
+                )
         try:
             proposal_run_stale_seconds = int(
                 os.environ.get("VOICE_PROPOSAL_RUN_STALE_SECONDS", "3600")
@@ -139,6 +175,18 @@ class Config:
             raise ValueError(
                 "VOICE_CAPTURE_APP_URL must be an absolute HTTP(S) origin without credentials or a path"
             )
+        web_push_enabled = _env_bool("VOICE_WEB_PUSH_ENABLED", False)
+        web_push_subject = os.environ.get("VOICE_WEB_PUSH_SUBJECT", "").strip() or None
+        if web_push_enabled:
+            if web_push_subject is None:
+                raise ValueError(
+                    "VOICE_WEB_PUSH_SUBJECT is required when VOICE_WEB_PUSH_ENABLED is true"
+                )
+            if not _WEB_PUSH_SUBJECT.fullmatch(web_push_subject):
+                raise ValueError(
+                    "VOICE_WEB_PUSH_SUBJECT must be mailto:you@example.invalid "
+                    "or https://example.invalid (host only: no port, path or slash)"
+                )
         return cls(
             state_dir=_env_path(
                 "VOICE_STATE_DIR", str(Path.home() / ".local/state/voice-note-intake")
@@ -178,10 +226,16 @@ class Config:
                 os.environ.get("VOICE_ARCHIVE_MAX_BYTES", str(5 * 1024**3))
             ),
             capture_retention_days=retention_days,
+            session_link_schemes=session_link_schemes,
             capture_app_url=capture_app_url,
             proposals_enabled=_env_bool("VOICE_PROPOSALS_ENABLED", True),
             proposal_run_stale_seconds=proposal_run_stale_seconds,
             proposal_expiry_days=proposal_expiry_days,
+            web_push_enabled=web_push_enabled,
+            web_push_subject=web_push_subject,
+            web_push_key_file=Path(os.environ["VOICE_WEB_PUSH_KEY_FILE"]).expanduser()
+            if os.environ.get("VOICE_WEB_PUSH_KEY_FILE")
+            else None,
             vault_sync=sync,
             vault_repo_dir=repo,
             vault_remote=remote,

@@ -31,6 +31,7 @@ textarea:focus, select:focus, button:focus-visible, a:focus-visible { outline: 3
 .empty { color: #66746d; font-size: .9rem; }
 .capture-list { list-style: none; margin: .8rem 0 0; padding: 0; }
 .capture { padding: .85rem 0; border-top: 1px solid #e7ece8; }
+.capture-requested { margin: 0 -.6rem; padding-inline: .6rem; border-radius: .6rem; background: #e9f2ec; }
 .capture-top { display: flex; align-items: flex-start; justify-content: space-between; gap: .75rem; }
 .capture-status { color: #31594a; font-size: .82rem; font-weight: 700; }
 .capture-date, .capture-preview { color: #66746d; font-size: .82rem; }
