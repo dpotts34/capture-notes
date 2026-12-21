@@ -1,4 +1,4 @@
-# Local voice notes
+# Capture notes
 
 Captures become Markdown notes. A capture is a voice recording, typed text, or forwarded text or a link, the last with an optional typed or spoken comment. Intake saves voice audio, uses speech recognition for voice notes, formats captures with a language model, writes notes and thread indexes, then notifies through ntfy or, optionally, Web Push to the capture app.
 
