@@ -190,19 +190,20 @@ class Worker:
                 )
                 if failed.status == "failed":
                     event_id = None
+                    nonce = notification_nonce or failed.notification_nonce
                     try:
                         event_id = await self.clients.notify(
                             "failed",
                             failed.note_path,
                             failed.request_id,
                             failed.thread_id,
-                            notification_nonce or failed.notification_nonce,
+                            nonce,
                         )
                     except Exception:
                         pass
                     if event_id:
-                        self.store.transition(
-                            job.request_id, "failed", notification_event_id=event_id
+                        self.store.record_failure_notice(
+                            job.request_id, nonce, event_id
                         )
             finally:
                 try:

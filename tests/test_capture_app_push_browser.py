@@ -138,7 +138,7 @@ async def test_notification_control_subscribes_reflects_state_and_unsubscribes(
                 await context.add_init_script(FAKE_PUSH_MANAGER)
                 await context.add_init_script(PERMISSION_PROMPT)
                 page = await context.new_page()
-                await page.goto(str(server.make_url("/")))
+                await page.goto(str(server.make_url("/history")))
                 toggle = page.locator("#notifications-toggle")
                 await toggle.wait_for()
                 assert await page.locator("#notifications").is_visible()
@@ -188,7 +188,7 @@ async def test_notification_control_reports_blocked_permission(available_config)
                     "Object.defineProperty(Notification, 'permission', { get: () => 'denied' });"
                 )
                 page = await context.new_page()
-                await page.goto(str(server.make_url("/")))
+                await page.goto(str(server.make_url("/history")))
                 toggle = page.locator("#notifications-toggle")
                 await toggle.wait_for()
                 assert await toggle.is_disabled()
@@ -212,7 +212,7 @@ async def test_notification_control_is_hidden_when_unavailable(available_config)
             async with TestServer(disabled) as server:
                 context = await browser.new_context(permissions=["notifications"])
                 await context.add_init_script(FAKE_PUSH_MANAGER)
-                page = await controlled_page(context, server)
+                page = await controlled_page(context, server, "/history")
                 await page.wait_for_timeout(500)
                 assert not await page.locator("#notifications").is_visible()
 
@@ -221,7 +221,7 @@ async def test_notification_control_is_hidden_when_unavailable(available_config)
                 # A browser without push, such as iOS outside the home-screen app.
                 context = await browser.new_context(permissions=["notifications"])
                 await context.add_init_script("delete window.PushManager;")
-                page = await controlled_page(context, server)
+                page = await controlled_page(context, server, "/history")
                 await page.wait_for_timeout(500)
                 assert not await page.locator("#notifications").is_visible()
         finally:
@@ -303,6 +303,7 @@ async def test_service_worker_shows_pushes_and_the_app_opens_the_recorded_target
                 assert recorded == str(server.make_url(target))
 
                 # A draft in progress is never navigated away from.
+                await page.get_by_role("button", name="Type").click()
                 await page.locator("#capture-text").fill("half-written thought")
                 await page.evaluate(
                     "document.dispatchEvent(new Event('visibilitychange'))"
@@ -317,7 +318,7 @@ async def test_service_worker_shows_pushes_and_the_app_opens_the_recorded_target
                     await page.evaluate(
                         "document.dispatchEvent(new Event('visibilitychange'))"
                     )
-                await page.locator("#proposal-reason").wait_for()
+                await page.get_by_role("heading", name="Explore the related idea.").wait_for()
                 assert await worker.evaluate("PushTarget.read()") is None
                 await page.goto(str(server.make_url("/")))
                 await page.wait_for_timeout(300)
@@ -334,15 +335,12 @@ async def test_service_worker_shows_pushes_and_the_app_opens_the_recorded_target
                 await worker.evaluate(PUSH_EVENT, payload)
                 async with page.expect_navigation(url=str(server.make_url(target))):
                     await worker.evaluate(CLICK_EVENT)
-                await page.locator("#proposal-reason").wait_for()
+                await page.get_by_role("heading", name="Explore the related idea.").wait_for()
                 assert (
                     await worker.evaluate(
                         "async () => (await self.registration.getNotifications()).length"
                     )
                     == 0
-                )
-                assert (
-                    await page.evaluate("PushTarget.read()") is None if False else True
                 )
         finally:
             await browser.close()
@@ -376,7 +374,7 @@ async count => {
 
 
 @pytest.mark.asyncio
-async def test_notification_link_to_a_capture_scrolls_to_and_marks_it(available_config):
+async def test_notification_link_to_a_capture_opens_its_timeline(available_config):
     from voice_note_intake.main import create_app
 
     async with async_playwright() as playwright:
@@ -385,26 +383,19 @@ async def test_notification_link_to_a_capture_scrolls_to_and_marks_it(available_
             async with TestServer(create_app(available_config)) as server:
                 page = await (await browser.new_context()).new_page()
                 await page.goto(str(server.make_url("/")))
-                await page.locator("#capture-text").wait_for()
+                await page.get_by_role("button", name="Type").wait_for()
+                await page.wait_for_timeout(300)
                 await page.evaluate(SEED_CAPTURES, 25)
                 wanted = "00000000-0000-4000-8000-000000000020"
                 await page.goto(str(server.make_url(f"/?capture={wanted}")))
+                steps = page.locator("#note-steps")
+                await steps.get_by_text("Capture number 20", exact=True).wait_for()
+                assert await steps.get_by_text("Capture number").count() == 1
 
-                marked = page.locator(".capture-requested")
-                await marked.wait_for()
-                assert await marked.count() == 1
-                assert await marked.get_attribute("data-request-id") == wanted
-                assert "Capture number 20" in await marked.inner_text()
-                # It was scrolled into view, and the mark survives the app's refreshes.
-                await page.wait_for_timeout(2000)
-                box = await marked.bounding_box()
-                assert 0 <= box["y"] < page.viewport_size["height"]
-
-                # A capture this device does not have changes nothing.
+                # Neither this device nor the server has this one.
                 await page.goto(
                     str(server.make_url("/?capture=00000000-0000-4000-8000-ffffffffffff"))
                 )
-                await page.locator(".capture").first.wait_for()
-                assert await page.locator(".capture-requested").count() == 0
+                await steps.get_by_text("This note could not be found.").wait_for()
         finally:
             await browser.close()

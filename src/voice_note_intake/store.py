@@ -609,6 +609,43 @@ class JobStore:
             ).fetchone()
         return self._row(row)
 
+    def retry_failed(self, request_id: str, note_sha256: str | None) -> Job | None:
+        """Queue a failed job again from the last step that finished.
+
+        ``note_sha256`` is the saved note as it is now, or None to write it again.
+        The failure notice is cleared so the outcome is notified; a worker still
+        sending that notice loses its claim. Returns None if the job is not failed.
+        """
+        with closing(self._connect()) as db, db:
+            cursor = db.execute(
+                "UPDATE jobs SET status = CASE "
+                "WHEN ? IS NOT NULL AND notification_summary IS NOT NULL THEN 'writing' "
+                "WHEN transcript_path IS NOT NULL THEN 'transcribed' "
+                "WHEN archive_path IS NOT NULL THEN 'archived' ELSE 'received' END, "
+                "note_path = CASE WHEN ? IS NULL THEN NULL ELSE note_path END, "
+                "note_sha256 = ?, retry_count = 0, error_stage = NULL, error_message = NULL, "
+                "notification_nonce = NULL, notification_event_id = NULL, "
+                "claim_owner = NULL, claim_expires_at = NULL, updated_at = ? "
+                "WHERE request_id = ? AND status = 'failed'",
+                (
+                    note_sha256,
+                    note_sha256,
+                    note_sha256,
+                    datetime.now(UTC).isoformat(),
+                    request_id,
+                ),
+            )
+        return self.get(request_id) if cursor.rowcount == 1 else None
+
+    def record_failure_notice(self, request_id: str, nonce: str, event_id: str) -> None:
+        """Record a delivered failure notice unless the job was retried meanwhile."""
+        with closing(self._connect()) as db, db:
+            db.execute(
+                "UPDATE jobs SET notification_event_id = ?, updated_at = ? "
+                "WHERE request_id = ? AND status = 'failed' AND notification_nonce = ?",
+                (event_id, datetime.now(UTC).isoformat(), request_id, nonce),
+            )
+
     def assert_claim(self, request_id: str, owner: str) -> None:
         now = datetime.now(UTC).isoformat()
         with closing(self._connect()) as db:
@@ -1360,8 +1397,9 @@ class JobStore:
                 "SELECT kind, status, proposed_at FROM proposals WHERE proposal_id = ?",
                 (proposal_id,),
             ).fetchone()
+            # A failed run stays with the owner until it is retried or skipped.
             allowed_statuses = (
-                {"pending", "expired"} if status == "approved" else {"pending"}
+                {"pending", "expired"} if status == "approved" else {"pending", "failed"}
             )
             if row is None or row["status"] not in allowed_statuses:
                 db.rollback()

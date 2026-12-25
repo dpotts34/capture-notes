@@ -5,18 +5,17 @@ import logging
 import uuid
 from collections.abc import Callable
 from datetime import UTC, datetime
-from pathlib import Path
 from typing import Any
 
 from aiohttp import web
 
+from .capture_app import app_page
 from .clients import ExternalClients
 from .config import Config
 from .proposals import ProposalService, capture_url
 from .spool import EmptyUpload, UploadTooLarge, durable_unlink, spool_stream
 from .store import RUNNER_KINDS, JobStore
 
-STATIC = Path(__file__).with_name("static")
 log = logging.getLogger(__name__)
 
 
@@ -57,23 +56,10 @@ def add_proposal_routes(
     wake_scheduler,
     run_service=None,
 ) -> None:
-    async def listing(_request: web.Request) -> web.FileResponse:
-        return web.FileResponse(
-            STATIC / "proposals.html", headers={"Cache-Control": "no-cache"}
-        )
-
-    async def detail_page(request: web.Request) -> web.FileResponse:
+    async def detail_page(request: web.Request) -> web.Response:
         if _proposal_id(request.match_info["proposal_id"]) is None:
             raise web.HTTPNotFound()
-        return web.FileResponse(
-            STATIC / "proposal.html", headers={"Cache-Control": "no-cache"}
-        )
-
-    async def asset(request: web.Request) -> web.FileResponse:
-        name = request.match_info["name"]
-        if name not in {"proposals.js", "proposals.css"}:
-            raise web.HTTPNotFound()
-        return web.FileResponse(STATIC / name)
+        return await app_page(request)
 
     async def list_api(request: web.Request) -> web.Response:
         status = request.query.get("status", "pending")
@@ -339,9 +325,8 @@ def add_proposal_routes(
             raise web.HTTPBadRequest(text=str(error)) from error
         return web.json_response(_public_proposal(result))
 
-    app.router.add_get("/proposals", listing)
+    app.router.add_get("/proposals", app_page)
     app.router.add_get("/proposals/{proposal_id}", detail_page)
-    app.router.add_get("/proposal-assets/{name}", asset)
     app.router.add_get("/v1/proposals", list_api)
     app.router.add_get("/v1/proposals/{proposal_id}", detail_api)
     app.router.add_post("/v1/proposals/{proposal_id}/decision", decision)

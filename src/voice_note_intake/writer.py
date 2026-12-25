@@ -194,6 +194,33 @@ class InboxWriter:
         finally:
             os.close(inbox_fd)
 
+    def current_note_sha256(self, job: Job) -> str | None:
+        """Hash of the job's saved note as it is now, edits included.
+
+        None when the note was never saved, was deleted, or belongs to another capture.
+        """
+        if job.note_path is None or job.note_sha256 is None:
+            return None
+        relative = Path(job.note_path)
+        if (
+            relative.is_absolute()
+            or relative.as_posix() != job.note_path
+            or relative.parent != self.config.inbox
+            or relative.suffix != ".md"
+        ):
+            raise UnsafeWrite("persisted note path is outside the inbox")
+        _inbox, inbox_fd = self._inbox(open_fd=True)
+        try:
+            with self._read_regular(inbox_fd, relative.name) as content:
+                identity = f'---\nrequest_id: "{job.request_id}"\n'.encode()
+                if not content.startswith(identity):
+                    return None
+                return hashlib.sha256(content).hexdigest()
+        except FileNotFoundError:
+            return None
+        finally:
+            os.close(inbox_fd)
+
     def update_proposal_section(
         self, job: Job, proposals: list[dict], proposal_base_url: str
     ) -> tuple[str, bool]:

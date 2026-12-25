@@ -103,16 +103,22 @@ async def test_proposal_page_shows_file_session_reference_as_text(available_conf
                 await page.goto(
                     str(server.make_url(f"/proposals/{proposal['proposal_id']}"))
                 )
-                # Browsers never open file: links from a web page, so the
-                # reference is shown as copyable text instead of a dead link.
-                field = page.locator("#proposer-session-field")
-                await field.wait_for()
-                reference = field.locator(".session-ref")
+                # Browsers never open file: links from a web page, so there is a
+                # Copy button instead of a dead link; the long path stays hidden.
+                copy = page.get_by_role("button", name="Copy proposer session reference")
+                await copy.wait_for()
+                reference = page.locator(".links code")
                 assert await reference.text_content() == session_ref
-                assert await reference.is_visible()
+                assert not await reference.is_visible()
                 assert not await page.get_by_role(
                     "link", name="Open proposer session"
                 ).is_visible()
+                # When copying is refused, the text appears so it can be selected.
+                await page.evaluate(
+                    "() => { navigator.clipboard.writeText = () => Promise.reject(new Error('no')); }"
+                )
+                await copy.click()
+                await reference.wait_for()
         finally:
             await browser.close()
 
@@ -159,19 +165,23 @@ async def test_proposal_page_opens_app_session_links_only_when_configured(
                 await page.goto(
                     str(server.make_url(f"/proposals/{proposal['proposal_id']}"))
                 )
-                field = page.locator("#proposer-session-field")
-                await field.wait_for()
+                await page.get_by_role("button", name="Copy").wait_for()
                 link = page.get_by_role("link", name="Open proposer session")
-                reference = field.locator(".session-ref")
+                reference = page.locator(".links code")
                 if schemes:
                     assert await link.get_attribute("href") == session_ref
                     assert not await reference.is_visible()
                 else:
                     assert not await link.is_visible()
                     assert await reference.text_content() == session_ref
-                    assert await reference.is_visible()
-                text = await page.locator("#proposal-text").inner_text()
-                assert "Questions for you:\n- Which model?" in text
+                    assert not await reference.is_visible()
+                # The question sits directly above the box that answers it.
+                await page.get_by_text("1 question at the end").wait_for()
+                answer = page.get_by_role("region", name="Your decision")
+                await answer.get_by_role("heading", name="One question for you").wait_for()
+                await answer.get_by_text("Which model?").wait_for()
+                await answer.get_by_role("textbox", name="Your answer").wait_for()
+                assert await page.locator(".prose").inner_text() == "Research the idea."
         finally:
             await browser.close()
 
@@ -233,14 +243,14 @@ async def test_proposal_page_records_a_spoken_comment(available_config, monkeypa
                     await record.wait_for()
                     assert await page.locator('input[type="file"]').count() == 0
                     await record.click()
-                    await page.get_by_text("Recording…").wait_for()
                     await page.wait_for_timeout(700)
-                    await page.get_by_role("button", name="Stop").click()
-                    await page.get_by_text("Spoken comment ready.").wait_for()
-                    assert await page.locator("#comment-preview").is_visible()
+                    await page.get_by_role("button", name="Stop recording").click()
+                    await page.get_by_role(
+                        "button", name="Play spoken comment"
+                    ).wait_for()
                     await page.get_by_role("button", name="Skip").click()
-                    await page.get_by_text("Decision saved.").wait_for(timeout=15000)
-                    assert await page.get_by_text("Spoken comment ready.").count() == 0
+                    await page.get_by_text("Skipped.").wait_for(timeout=15000)
+                    await page.get_by_text("You skipped it").wait_for()
 
                 db = sqlite3.connect(store.path)
                 try:
@@ -263,13 +273,47 @@ async def test_proposal_page_records_a_spoken_comment(available_config, monkeypa
             await browser.close()
 
 
+async def send_typed(page, text):
+    await page.get_by_role("button", name="Type").click()
+    await page.get_by_label("Your note").fill(text)
+    await page.get_by_role("button", name="Send", exact=True).click()
+
+
+async def show_all(page):
+    await page.locator("[data-nav=history]").click()
+    await page.get_by_role("button", name="All", exact=True).click()
+
+
+def row(page, text):
+    return page.locator("#history-list li").filter(has_text=text)
+
+
+# Runs `work` against the app's own store on the device.
+WITH_STORE = """
+async work => {
+  const db = await new Promise((resolve, reject) => {
+    const request = indexedDB.open('capture-outbox', 1);
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+  const transaction = db.transaction('captures', 'readwrite');
+  const request = new Function('store', `return ${work}`)(transaction.objectStore('captures'));
+  await new Promise((resolve, reject) => {
+    transaction.oncomplete = resolve;
+    transaction.onerror = () => reject(transaction.error);
+  });
+  db.close();
+  return request.result;
+}
+"""
+
+
 @pytest.mark.asyncio
 async def test_capture_app_type_outbox_threads_retention_and_export(available_config):
     from voice_note_intake.main import create_app
 
     async with async_playwright() as playwright:
-        executable = Path(playwright.chromium.executable_path)
-        if not executable.is_file():
+        if not Path(playwright.chromium.executable_path).is_file():
             pytest.skip("Playwright Chromium is not installed")
         browser = await playwright.chromium.launch()
         try:
@@ -282,8 +326,7 @@ async def test_capture_app_type_outbox_threads_retention_and_export(available_co
                     ntfy_url=str(fake_server.make_url("/ntfy")),
                     capture_retention_days=30,
                 )
-                intake = create_app(config)
-                async with TestServer(intake) as server:
+                async with TestServer(create_app(config)) as server:
                     context = await browser.new_context(accept_downloads=True)
                     page = await context.new_page()
                     accepted: list[dict[str, Any]] = []
@@ -297,7 +340,6 @@ async def test_capture_app_type_outbox_threads_retention_and_export(available_co
 
                     page.on("response", record_acceptance)
                     await page.goto(str(server.make_url("/")))
-                    await page.get_by_role("heading", name="Type").wait_for()
                     await page.wait_for_function(
                         "navigator.serviceWorker.controller !== null", timeout=10000
                     )
@@ -308,17 +350,11 @@ async def test_capture_app_type_outbox_threads_retention_and_export(available_co
                     assert (await manifest.json())["start_url"] == "./"
 
                     first_text = "A browser-created typed capture."
-                    await page.get_by_label("Your note").fill(first_text)
-                    await page.get_by_role("button", name="Send note").click()
-                    first_item = page.locator(".capture").filter(has_text=first_text)
-                    await (
-                        page.locator("#compose-message")
-                        .get_by_text("Sent.", exact=False)
-                        .wait_for(timeout=10000)
-                    )
-                    await first_item.get_by_text("Done", exact=True).wait_for(
-                        timeout=20000
-                    )
+                    await send_typed(page, first_text)
+                    # The capture screen follows what was just sent.
+                    await page.get_by_role(
+                        "link", name=f"Note written: {first_text}"
+                    ).wait_for(timeout=20000)
                     assert accepted and accepted[0]["form"] == "typed"
                     first_thread = accepted[0]["thread_id"]
                     await page.wait_for_function(
@@ -330,31 +366,27 @@ async def test_capture_app_type_outbox_threads_retention_and_export(available_co
                     # Fail one real upload at the browser boundary, then restore it and
                     # let the app retry the same queued request while it remains open.
                     second_text = "This note waits for the intake and then retries."
-                    await page.locator("#thread-choice").select_option(first_thread)
-                    await page.get_by_label("Your note").fill(second_text)
 
                     async def fail_upload(route):
                         await route.abort("failed")
 
                     await page.route("**/v1/voice-notes", fail_upload)
-                    await page.get_by_role("button", name="Send note").click()
-                    second_item = page.locator(".capture").filter(has_text=second_text)
-                    await second_item.get_by_text(
-                        "Waiting to send", exact=True
-                    ).wait_for(timeout=10000)
-                    await page.get_by_text("1 waiting", exact=True).wait_for()
-                    await (
-                        page.locator("#compose-message")
-                        .get_by_text(
-                            "It will send when the intake is reachable.", exact=False
-                        )
-                        .wait_for(timeout=10000)
+                    await page.get_by_role("button", name="Type").click()
+                    await page.locator("#thread-choice").select_option(first_thread)
+                    await page.get_by_label("Your note").fill(second_text)
+                    await page.get_by_role("button", name="Send", exact=True).click()
+                    waiting = page.get_by_role(
+                        "link", name=f"Waiting to send: {second_text}"
                     )
+                    await waiting.wait_for(timeout=10000)
+                    await waiting.click()
+                    await page.get_by_text(
+                        "It will send when the intake is reachable", exact=False
+                    ).wait_for()
                     await page.unroute("**/v1/voice-notes", fail_upload)
-                    await second_item.get_by_text("Done", exact=True).wait_for(
+                    await page.get_by_text("Note written", exact=True).wait_for(
                         timeout=20000
                     )
-                    await page.get_by_text("0 waiting", exact=True).wait_for()
                     assert len(accepted) == 2
                     assert accepted[1]["idempotent"] is False
                     assert accepted[1]["thread_id"] == first_thread
@@ -365,8 +397,7 @@ async def test_capture_app_type_outbox_threads_retention_and_export(available_co
                         for note in notes
                         if accepted[1]["request_id"] in note.read_text()
                     )
-                    second_note_text = second_note.read_text()
-                    assert f'thread_id: "{first_thread}"' in second_note_text
+                    assert f'thread_id: "{first_thread}"' in second_note.read_text()
                     assert (
                         f"[[{config.inbox.as_posix()}/{second_note.stem}]]"
                         in (
@@ -374,50 +405,36 @@ async def test_capture_app_type_outbox_threads_retention_and_export(available_co
                         ).read_text()
                     )
 
+                    await show_all(page)
+                    await row(page, first_text).get_by_role("link").click()
                     async with page.expect_download() as download_info:
-                        await first_item.get_by_role("button", name="Export").click()
+                        await page.get_by_role("button", name="Export").click()
                     download = await download_info.value
                     assert Path(await download.path()).read_text() == first_text
 
-                    await page.evaluate("""async () => {
-                      const db = await new Promise((resolve, reject) => {
-                        const request = indexedDB.open('capture-outbox', 1);
-                        request.onsuccess = () => resolve(request.result);
-                        request.onerror = () => reject(request.error);
-                      });
-                      await new Promise((resolve, reject) => {
-                        const transaction = db.transaction('captures', 'readwrite');
-                        transaction.objectStore('captures').put({
+                    await page.evaluate(
+                        WITH_STORE,
+                        """store.put({
                           requestId: 'expired-capture', threadId: 'expired-thread',
                           text: 'expired local copy',
                           createdAt: new Date(Date.now() - 32 * 86400000).toISOString(),
                           completedAt: new Date(Date.now() - 31 * 86400000).toISOString(),
                           received: true, status: 'completed'
-                        });
-                        transaction.oncomplete = resolve;
-                        transaction.onerror = () => reject(transaction.error);
-                      });
-                      db.close();
-                    }""")
-                    await page.reload()
-                    await page.wait_for_function(
-                        "!document.body.innerText.includes('expired local copy')"
+                        })""",
                     )
-                    exists = await page.evaluate("""async () => {
-                      const db = await new Promise((resolve, reject) => {
-                        const request = indexedDB.open('capture-outbox', 1);
-                        request.onsuccess = () => resolve(request.result);
-                        request.onerror = () => reject(request.error);
-                      });
-                      const found = await new Promise((resolve, reject) => {
-                        const request = db.transaction('captures', 'readonly').objectStore('captures').get('expired-capture');
-                        request.onsuccess = () => resolve(request.result !== undefined);
-                        request.onerror = () => reject(request.error);
-                      });
-                      db.close();
-                      return found;
-                    }""")
-                    assert not exists
+                    await page.goto(str(server.make_url("/history#all")))
+                    await page.reload()
+                    await row(page, first_text).wait_for()
+                    await row(page, "expired local copy").wait_for(state="detached")
+                    assert (
+                        await page.evaluate(WITH_STORE, "store.get('expired-capture')")
+                        is None
+                    )
+
+                    # Every address opens without a network, from the stored page.
+                    await context.set_offline(True)
+                    await page.goto(str(server.make_url("/history#all")))
+                    await row(page, first_text).wait_for()
                     await context.close()
         finally:
             await browser.close()
@@ -428,8 +445,7 @@ async def test_record_and_forward_capture_media_and_shortcut_handoff(available_c
     from voice_note_intake.main import create_app
 
     async with async_playwright() as playwright:
-        executable = Path(playwright.chromium.executable_path)
-        if not executable.is_file():
+        if not Path(playwright.chromium.executable_path).is_file():
             pytest.skip("Playwright Chromium is not installed")
         browser = await playwright.chromium.launch(
             args=[
@@ -445,7 +461,6 @@ async def test_record_and_forward_capture_media_and_shortcut_handoff(available_c
                     asr_url=str(fake_server.make_url("/asr")),
                     llm_url=str(fake_server.make_url("/llm")),
                     ntfy_url=str(fake_server.make_url("/ntfy")),
-                    capture_retention_days=30,
                 )
                 async with TestServer(create_app(config)) as server:
                     context = await browser.new_context()
@@ -465,31 +480,54 @@ async def test_record_and_forward_capture_media_and_shortcut_handoff(available_c
 
                     page.on("response", record_acceptance)
 
+                    async def record_voice():
+                        await page.get_by_role("button", name="Start recording").click()
+                        await page.wait_for_timeout(500)
+                        await page.get_by_role("button", name="Stop recording").click()
+                        await page.get_by_role("button", name="Play recording").wait_for()
+
                     await page.goto(str(server.make_url("/")))
-                    await page.get_by_role("button", name="Record", exact=True).click()
-                    await page.get_by_role("button", name="Start recording").click()
-                    await page.wait_for_timeout(300)
-                    await page.get_by_role("button", name="Stop recording").click()
-                    await page.locator("#recording-preview").wait_for(state="visible")
-                    await page.get_by_role("button", name="Send recording").click()
-                    voice_item = page.locator(".capture").filter(has_text="Voice note")
-                    await voice_item.get_by_text("Done", exact=True).wait_for(
+                    await record_voice()
+                    await page.get_by_role("button", name="Discard").click()
+                    await page.get_by_role("button", name="Start recording").wait_for()
+                    assert not accepted
+                    await record_voice()
+                    await page.get_by_role("button", name="Send", exact=True).click()
+                    await page.get_by_role("link", name="Note written: ").click(
                         timeout=20000
                     )
                     assert accepted[0]["form"] == "voice"
-                    assert await voice_item.locator("audio").count() == 1
                     voice_thread = accepted[0]["thread_id"]
+                    # The timeline shows what was heard, and its recording.
+                    steps = page.locator("#note-steps")
+                    await steps.get_by_text("unused by typed notes").wait_for()
+                    await steps.get_by_role("button", name="Play voice note").wait_for()
+
+                    # The timeline refreshes every 1.5 s, and must not replace a player
+                    # that is playing, even when a capture changes meanwhile.
+                    await page.evaluate("""async () => {
+                      window.player = document.querySelector('#note-steps audio');
+                      player.loop = true;
+                      await player.play();
+                    }""")
+                    await page.evaluate(
+                        WITH_STORE,
+                        f"""Object.assign(store.get('{accepted[0]["request_id"]}'), {{
+                          onsuccess: event => store.put({{ ...event.target.result, transcript: 'changed meanwhile' }})
+                        }})""",
+                    )
+                    await page.wait_for_timeout(3500)
+                    assert await page.evaluate("player.isConnected && !player.paused")
+                    await page.evaluate("player.pause()")
+                    await steps.get_by_text("changed meanwhile").wait_for(timeout=5000)
 
                     await page.goto(str(server.make_url("/?text=Shortcut%20handoff")))
                     await page.get_by_role("heading", name="Forward").wait_for()
-                    assert (
-                        await page.locator("#forwarded-text").input_value()
-                        == "Shortcut handoff"
-                    )
-                    await page.get_by_role("button", name="Read clipboard").click()
-                    assert (
-                        await page.locator("#forwarded-text").input_value()
-                        == "https://example.invalid/article"
+                    forwarded = page.get_by_label("Forwarded text or link")
+                    assert await forwarded.input_value() == "Shortcut handoff"
+                    await page.get_by_role("button", name="Paste clipboard").click()
+                    await page.wait_for_function(
+                        "document.querySelector('#forwarded-text').value === 'https://example.invalid/article'"
                     )
                     await page.wait_for_function(
                         "threadId => [...document.querySelector('#forward-thread-choice').options].some(option => option.value === threadId)",
@@ -499,37 +537,201 @@ async def test_record_and_forward_capture_media_and_shortcut_handoff(available_c
                     await page.locator("#forward-thread-choice").select_option(
                         voice_thread
                     )
-                    await page.get_by_label("Your comment (optional)").fill(
-                        "Keep this for later."
-                    )
-                    await page.get_by_role("button", name="Send forward").click()
-                    forward_item = page.locator(".capture").filter(
-                        has_text="Keep this for later."
-                    )
-                    await forward_item.get_by_text("Done", exact=True).wait_for(
-                        timeout=20000
-                    )
+                    why = page.get_by_role("textbox", name="Why are you keeping this?")
+                    await why.fill("Keep this for later.")
+                    # One comment is typed or spoken, never both.
+                    mic = page.get_by_role("button", name="Record spoken comment")
+                    assert not await mic.is_visible()
+                    await page.get_by_role("button", name="Send", exact=True).click()
+                    await page.get_by_role(
+                        "link", name="Note written: Keep this for later."
+                    ).wait_for(timeout=20000)
                     assert accepted[1]["form"] == "forwarded"
                     assert accepted[1]["thread_id"] == voice_thread
 
-                    await page.locator("#forwarded-text").fill(
-                        "https://example.invalid/spoken"
-                    )
+                    await page.get_by_role("button", name="Forward").click()
+                    assert await why.input_value() == ""
+                    await forwarded.fill("https://example.invalid/spoken")
+                    await mic.click()
+                    await page.wait_for_timeout(500)
+                    await page.get_by_role("button", name="Stop recording").click()
                     await page.get_by_role(
-                        "button", name="Record spoken comment"
-                    ).click()
-                    await page.wait_for_timeout(300)
-                    await page.get_by_role("button", name="Stop comment").click()
-                    await page.locator("#comment-preview").wait_for(state="visible")
-                    await page.get_by_role("button", name="Send forward").click()
-                    spoken_item = page.locator(".capture").filter(
-                        has_text="https://example.invalid/spoken"
-                    )
-                    await spoken_item.get_by_text("Done", exact=True).wait_for(
+                        "button", name="Play spoken comment"
+                    ).wait_for()
+                    await page.get_by_role("button", name="Send", exact=True).click()
+                    await page.get_by_role("link", name="Note written: ").click(
                         timeout=20000
                     )
+                    await steps.get_by_text("https://example.invalid/spoken").wait_for()
+                    await steps.get_by_role(
+                        "button", name="Play spoken comment"
+                    ).wait_for()
+                    await steps.get_by_role(
+                        "button", name="Export spoken comment"
+                    ).wait_for()
                     assert accepted[2]["form"] == "forwarded"
-                    assert await spoken_item.locator("audio").count() == 1
                     await context.close()
+        finally:
+            await browser.close()
+
+
+@pytest.mark.asyncio
+async def test_failed_capture_can_be_retried_from_the_app(available_config):
+    from voice_note_intake.main import CLIENTS_KEY, create_app
+
+    async with async_playwright() as playwright:
+        if not Path(playwright.chromium.executable_path).is_file():
+            pytest.skip("Playwright Chromium is not installed")
+        browser = await playwright.chromium.launch()
+        try:
+            remote = await fake_services()
+            async with TestServer(remote) as fake_server:
+                app = create_app(
+                    replace(
+                        available_config,
+                        max_retries=1,
+                        llm_url=str(fake_server.make_url("/down")),
+                        ntfy_url=str(fake_server.make_url("/ntfy")),
+                    )
+                )
+                async with TestServer(app) as server:
+                    page = await browser.new_page()
+                    await page.goto(str(server.make_url("/")))
+                    await send_typed(page, "Keep this thought.")
+                    failed = page.get_by_role("link", name="Failed: Keep this thought.")
+                    await failed.wait_for(timeout=20000)
+                    # A failure waits for the owner.
+                    await page.get_by_label("1 need you").wait_for()
+                    await failed.click()
+                    retry = page.get_by_role("button", name="Retry")
+                    await retry.wait_for()
+
+                    clients = app[CLIENTS_KEY]
+                    clients.config = replace(
+                        clients.config, llm_url=str(fake_server.make_url("/llm"))
+                    )
+                    await retry.click()
+                    await page.get_by_text("Note written", exact=True).wait_for(
+                        timeout=20000
+                    )
+                    assert await retry.count() == 0
+
+                    # A capture this device recorded as failed before the server
+                    # finished it catches up, and a saved note says so.
+                    async def saved_but_failed(route):
+                        await route.fulfill(
+                            json={
+                                "status": "failed",
+                                "note_path": "Captures/Saved.md",
+                                "updated_at": "2030-01-01T00:00:00+00:00",
+                            }
+                        )
+
+                    await page.route("**/v1/jobs/*", saved_but_failed)
+                    await page.evaluate(
+                        WITH_STORE,
+                        """store.put({
+                          requestId: 'old-failure', threadId: 'old-thread', form: 'typed',
+                          text: 'an older failure', createdAt: new Date().toISOString(),
+                          updatedAt: new Date().toISOString(),
+                          received: true, status: 'failed'
+                        })""",
+                    )
+                    await show_all(page)
+                    older = row(page, "an older failure")
+                    await older.get_by_text("Note saved, not finished").wait_for()
+                    await older.get_by_role("link").click()
+                    await page.get_by_role("button", name="Retry").wait_for()
+        finally:
+            await browser.close()
+
+
+@pytest.mark.asyncio
+async def test_revise_asks_what_to_change_in_place(available_config, monkeypatch):
+    import voice_note_intake.main as main_module
+    from voice_note_intake.main import create_app
+
+    comments: list[str] = []
+
+    class Proposer:
+        def propose(self, capture):
+            if capture.proposal_comment:
+                comments.append(capture.proposal_comment)
+            number = len(comments) + 1
+            return [
+                {
+                    "kind": "research_note",
+                    "reason": f"Plan {number}",
+                    "content": "Compare: 1) cost; 2) effort.\n\nQuestions for you:\n- How soon?",
+                    "proposed_at": None,
+                }
+            ]
+
+    monkeypatch.setattr(main_module, "create_proposer", lambda _config: Proposer())
+    async with async_playwright() as playwright:
+        if not Path(playwright.chromium.executable_path).is_file():
+            pytest.skip("Playwright Chromium is not installed")
+        browser = await playwright.chromium.launch()
+        try:
+            remote = await fake_services()
+            async with TestServer(remote) as fake_server:
+                config = replace(
+                    available_config,
+                    llm_url=str(fake_server.make_url("/llm")),
+                    ntfy_url=str(fake_server.make_url("/ntfy")),
+                )
+                async with TestServer(create_app(config)) as server:
+                    page = await browser.new_page(viewport={"width": 390, "height": 844})
+                    await page.goto(str(server.make_url("/")))
+                    await send_typed(page, "Think about a plan.")
+                    await page.get_by_role(
+                        "link", name="Proposal: Think about a plan."
+                    ).click(timeout=20000)
+                    await page.get_by_role("link", name="Review proposal").click()
+                    await page.get_by_role("heading", name="Plan 1").wait_for()
+                    assert await page.locator(".prose li").all_text_contents() == [
+                        "cost",
+                        "effort.",
+                    ]
+
+                    answer = page.get_by_role("textbox", name="Your answer")
+                    await answer.fill("Next month.")
+                    await page.get_by_role("button", name="Revise").click()
+                    change = page.get_by_role("textbox", name="What should change?")
+                    # What was already written comes along, both ways.
+                    assert await change.input_value() == "Next month."
+                    assert await change.evaluate("field => field === document.activeElement")
+                    assert not await page.get_by_role("button", name="Approve").is_visible()
+                    await page.get_by_role("button", name="Cancel").click()
+                    assert await answer.input_value() == "Next month."
+
+                    await answer.fill("")
+                    await page.get_by_role("button", name="Revise").click()
+                    await page.get_by_role("button", name="Send changes").click()
+                    await page.get_by_text("Say or write what should change.").wait_for()
+                    assert comments == []
+                    await change.fill("Make it cheaper.")
+                    await page.get_by_role("button", name="Send changes").click()
+
+                    # Back on the timeline, with the replacement as its newest step.
+                    await page.get_by_text("You asked for changes").wait_for()
+                    await page.get_by_text("Make it cheaper.").wait_for()
+                    assert comments == ["Make it cheaper."]
+                    await page.get_by_role("link", name="Review proposal").click()
+                    await page.get_by_role("heading", name="Plan 2").wait_for()
+                    assert await answer.input_value() == ""
+
+                    await page.get_by_role("link", name="Back to this note").click()
+                    await page.get_by_text("You wrote", exact=True).wait_for()
+                    await page.get_by_role("link", name="Back to history").click()
+                    await row(page, "Think about a plan.").get_by_text(
+                        "Proposal", exact=True
+                    ).wait_for()
+
+                    # The same note on a device that does not hold the capture.
+                    other = await (await browser.new_context()).new_page()
+                    await other.goto(str(server.make_url("/proposals")))
+                    await row(other, "Plan").get_by_role("link").click()
+                    await other.get_by_text("Think about a plan.").wait_for()
         finally:
             await browser.close()

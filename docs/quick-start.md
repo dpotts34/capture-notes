@@ -65,21 +65,20 @@ curl --fail-with-body http://127.0.0.1:8791/health
 
 Phones cannot reach loopback. Set `VOICE_BIND_HOST` to a private interface address and restrict access with a firewall.
 
-**Exposure warning.** Intake has no authentication, TLS, or access control. Anyone who can reach its port can upload captures, list recent threads with their previews, read every proposal (including the text of the capture it came from), approve or skip proposals, and start runner plugins, which may run coding agents or other tools on your machine. Runner run tokens are sent to a report URL built from `VOICE_CAPTURE_APP_URL`; over plain HTTP they travel in clear text. Intake refuses state-changing requests that a browser sends from another web origin, so a web page you visit cannot post to it from your browser; clients that send no `Origin` header, such as curl and iPhone Shortcuts, are unaffected. That does not replace network restrictions. Use a trusted private network or overlay, put TLS in front (see the [capture app](#capture-app)), and never expose intake to the internet or untrusted networks.
+**Exposure warning.** Intake has no authentication, TLS, or access control. Anyone who can reach its port can upload captures, list recent threads with their previews, read the text or transcript of any capture whose ID they have, read every proposal (including that ID and the text of the capture it came from), approve or skip proposals, and start runner plugins, which may run coding agents or other tools on your machine. Runner run tokens are sent to a report URL built from `VOICE_CAPTURE_APP_URL`; over plain HTTP they travel in clear text. Intake refuses state-changing requests that a browser sends from another web origin, so a web page you visit cannot post to it from your browser; clients that send no `Origin` header, such as curl and iPhone Shortcuts, are unaffected. That does not replace network restrictions. Use a trusted private network or overlay, put TLS in front (see the [capture app](#capture-app)), and never expose intake to the internet or untrusted networks.
 
 ## Capture app
 
-Intake serves a small web app at its root (`/`, by default `http://127.0.0.1:8791/`). It uses relative same-origin URLs and has three screens:
+Intake serves a small web app at its root (`/`, by default `http://127.0.0.1:8791/`). It has two tabs:
 
-- **Record**: record a voice note in the browser, preview it, and send it.
-- **Type**: write a note.
-- **Forward**: paste text or a link, or use **Read clipboard**, add an optional typed comment or record a spoken one, and send it.
+- **Capture** opens on recording: tap to talk, tap to stop, listen back, then send or discard. **Type** writes a note. **Forward** takes text or a link (or **Paste clipboard**) with an optional typed or spoken comment.
+- **History** (`/history`) lists each note once, with your own words and where it stands. **Needs you** holds waiting [proposals](#proposals) and anything that failed; **Working**, **Done** and **All** hold the rest. The number beside History is how many notes need you.
 
-Each screen lets you start a new thread or add to a recent one. Every capture is first saved in an IndexedDB outbox on the device. The app retries sending while it is open until intake confirms receipt, then follows the job until it is completed or failed. Completed and failed local copies are kept for `VOICE_CAPTURE_RETENTION_DAYS` days after they finish (default `30`, at least `1`) and can be exported (the recording, or the text as a `.txt` file). Captures still waiting to send are never deleted by retention. The manifest and service worker cache the app shell so it opens offline and can be added to a phone's home screen.
+Opening a note shows its timeline: what you captured (with its recording), the note, each proposal, what you decided and the result. **Review proposal** opens the proposal as a page, with any questions directly above the box that answers them. **Revise** asks what should change, typed or spoken, and brings back a new proposal. A note captured on another device shows its text but not its recording.
+
+Every way of capturing lets you start a new thread or add to a recent one. Every capture is first saved in an IndexedDB outbox on the device. The app retries sending while it is open until intake confirms receipt, then follows the job until it is completed or failed. Completed and failed local copies are kept for `VOICE_CAPTURE_RETENTION_DAYS` days after they finish (default `30`, at least `1`) and can be exported from their timeline (the recording, or the text as a `.txt` file). Captures still waiting to send are never deleted by retention. A failed capture shows a Retry button, which continues from the last finished step; if its note was already written, the note is kept, including any edits. The manifest and service worker cache the app shell so it opens offline and can be added to a phone's home screen.
 
 Browsers expose recording, clipboard reading, service workers and `crypto.randomUUID()` (which the app uses to create capture IDs) only on secure origins. Serve the app over HTTPS, for example through a TLS reverse proxy on your private network, or open it on `localhost`. Over a plain `http://` LAN address the app cannot create captures or be installed; the [upload API](#upload-and-check-status) still works there. Set `VOICE_CAPTURE_APP_URL` to the origin your devices use, because notification links are built from it.
-
-The `/proposals` page, linked from the app once proposals are enabled, lists [proposals](#proposals).
 
 ### Push notifications
 
@@ -93,9 +92,9 @@ VOICE_WEB_PUSH_SUBJECT=mailto:you@example.invalid   # or https://example.invalid
 
 Web Push is off unless `VOICE_WEB_PUSH_ENABLED` is true. The subject tells push services who operates the server. It must be `mailto:you@example.invalid` or an `https://` host name alone (`https://example.invalid`): no port, path, query or trailing slash, because the VAPID signing library rejects anything else and every push would fail. On first start intake creates a VAPID key pair in the key file with mode `0600`, and refuses to start if an existing key file is accessible by group or others. Keep it, and the state directory, private and backed up: a new key pair means every device has to turn notifications on again.
 
-Open the capture app from the home screen and choose **Turn on notifications**. The control appears only when the browser can receive push (on iOS, only in the installed app) and Web Push is enabled on the server. The permission prompt appears when you tap it. **Turn off notifications** removes the subscription. Each device subscribes separately, and every subscription receives every push.
+Open the capture app from the home screen and choose **Turn on notifications** at the end of History. The control appears only when the browser can receive push (on iOS, only in the installed app) and Web Push is enabled on the server. The permission prompt appears when you tap it. **Turn off notifications** removes the subscription. Each device subscribes separately, and every subscription receives every push.
 
-Intake sends one encrypted push per subscription containing a title, a short body and the page to open (the capture's entry under Recent captures, or the proposal page for proposals, run results and reminders; a finished run's page links to the result). A subscription that the push service reports gone (404 or 410) is deleted. When there are no subscriptions, or every push fails, the notification goes to ntfy as before, so nothing is lost.
+Intake sends one encrypted push per subscription containing a title, a short body and the page to open (the capture's timeline, or the proposal page for proposals, run results and reminders; a finished run's page links to the result). A subscription that the push service reports gone (404 or 410) is deleted. When there are no subscriptions, or every push fails, the notification goes to ntfy as before, so nothing is lost.
 
 iOS sometimes opens the app's start page, or only brings an open app forward, instead of handling the tap. The service worker therefore records the page of the latest push, and the app opens it on launch if it has not been visited yet (for up to 30 minutes, and never while there is unsent text on screen).
 
@@ -111,7 +110,7 @@ Intake sends pushes to whatever endpoint a subscription names, so the usual [exp
 
 ## Proposals
 
-An optional proposer plugin can inspect each completed capture once and suggest follow-up work. Proposals are stored in the job database, announced through ntfy (or [Web Push](#push-notifications)), and reviewed at `/proposals`. With no proposer factory configured, proposal routes and notifications are off, and `VOICE_PROPOSALS_ENABLED=false` also stops automatic and manual runs.
+An optional proposer plugin can inspect each completed capture once and suggest follow-up work. Proposals are stored in the job database, announced through ntfy (or [Web Push](#push-notifications)), and reviewed in the capture app's History (`/proposals` opens it too). With no proposer factory configured, proposal routes and notifications are off, and `VOICE_PROPOSALS_ENABLED=false` also stops automatic and manual runs.
 
 Set `VOICE_PROPOSER_FACTORY=module:callable`. The module must be importable in the service environment, and runs as trusted code with the service's permissions. Intake calls `callable(config=config)` once at startup; it must return an object with `propose(capture)`. `propose` can be a plain function (intake runs it in a worker thread) or `async def`.
 
@@ -173,7 +172,7 @@ def capabilities(self):
     }
 ```
 
-The proposal page builds its controls from this: an **Approve with *label*** button for every available runner (**Retry with *label*** after a failed run) and, for a runner that lists `models` or `efforts`, a picker for each, preselected from the last choice the owner ran that runner with. Intake refuses a runner, model, or effort the plugin did not list: a runner that lists `models` needs one of them, and one that lists none takes none (the same for `efforts`).
+The proposal page builds its controls from this: **Approve** (**Retry** after a failed run, which can also be skipped), a **Run with** list when more than one runner is available and, for a runner that lists `models` or `efforts`, a picker for each, preselected from the last choice the owner ran that runner with. Intake refuses a runner, model, or effort the plugin did not list: a runner that lists `models` needs one of them, and one that lists none takes none (the same for `efforts`).
 
 With no runner plugin configured, or one that lists no runners, there is nothing to run: Approve on a research note, learning material, or project update only records the decision as approved, with the owner's comment, and starts nothing. A decision that names a runner is refused in that case. Once runners are configured, approving needs a runner.
 
@@ -198,7 +197,7 @@ Whatever does the work reports back with an HTTP `POST` to `options["report_url"
 | `status` | `done` or `failed`. `started` is also accepted while the run is going, to record `session_ref` without finishing it. |
 | `result_note_path` | Required with `done`: the vault-relative path of the note the run wrote or updated. It must use `/`, end in `.md`, contain no hidden or `..` parts and no symlinks, and exist in the vault. |
 | `error` | Required with `failed`: why the run failed (kept to 2000 characters). |
-| `session_ref` | Optional, sent with `started`: text that identifies the run's session. The proposal page links it when it is an `http:` or `https:` URL, or uses a scheme listed in `VOICE_SESSION_LINK_SCHEMES` (comma-separated, for an app on the phone that opens its own session links, e.g. `myapp`); otherwise it shows the text with a copy button. |
+| `session_ref` | Optional, sent with `started`: text that identifies the run's session. The proposal page links it when it is an `http:` or `https:` URL, or uses a scheme listed in `VOICE_SESSION_LINK_SCHEMES` (comma-separated, for an app on the phone that opens its own session links, e.g. `myapp`); otherwise it has a copy button. |
 
 ```sh
 curl --fail-with-body -X POST "$REPORT_URL" \
@@ -271,6 +270,8 @@ curl --fail-with-body -F "audio=@recording.wav;type=audio/wav" \
   -F "request_id=$REQUEST_ID" -F "thread_id=$REQUEST_ID" \
   http://127.0.0.1:8791/v1/voice-notes
 curl --fail-with-body "http://127.0.0.1:8791/v1/jobs/$REQUEST_ID"
+# Only for a job whose status is "failed": continue from the last finished step.
+curl --fail-with-body -X POST "http://127.0.0.1:8791/v1/jobs/$REQUEST_ID/retry"
 curl --fail-with-body 'http://127.0.0.1:8791/v1/threads?limit=10'
 ```
 
@@ -309,7 +310,7 @@ curl --fail-with-body -F "forwarded_text=@shared-text.txt;type=text/plain" \
 
 The comment recording is archived, transcribed and cleaned; the forwarded text is never cleaned. Do not send both comment fields.
 
-HTTP `202` means the capture and SQLite job are saved, not completed. Poll for `completed` or `failed`. Notes are create-only; no unrelated files are overwritten. They are written to the inbox folder and grouped by `<threads folder>/<thread_id>.md`. `VOICE_INBOX` and `VOICE_THREADS` select those two folder names inside the vault. They default to `Voice Inbox` and `Voice Threads`, must be different, and must each be a single safe vault-relative folder name (no `/`, no `..`). Shared thread IDs do not give the LLM earlier conversation. To rename the folders of an existing vault, see [Move capture folders](#move-capture-folders).
+HTTP `202` means the capture and SQLite job are saved, not completed. Poll for `completed` or `failed`. The job includes the `transcript` of a recording once speech recognition has run. Notes are create-only; no unrelated files are overwritten. They are written to the inbox folder and grouped by `<threads folder>/<thread_id>.md`. `VOICE_INBOX` and `VOICE_THREADS` select those two folder names inside the vault. They default to `Voice Inbox` and `Voice Threads`, must be different, and must each be a single safe vault-relative folder name (no `/`, no `..`). Shared thread IDs do not give the LLM earlier conversation. To rename the folders of an existing vault, see [Move capture folders](#move-capture-folders).
 
 Each new voice note ends with `# Transcript`. The model first cleans dictation with the [OpenWhispr prompt](https://github.com/OpenWhispr/openwhispr/blob/3577e5c9b2b06f7667a4b9d489935addba488341/src/locales/en/prompts.json), then makes the shorter note from that cleaned text. Code appends the cleaned transcript unchanged, outside the summarization step. Raw ASR text stays in `VOICE_STATE_DIR/transcripts/`. Existing notes stay unchanged. [Prompt credit and MIT terms](../THIRD_PARTY_NOTICES.md#openwhispr-cleanup-prompt).
 

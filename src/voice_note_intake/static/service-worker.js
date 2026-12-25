@@ -1,18 +1,25 @@
 importScripts("./push-target.js");
 
-const CACHE = "capture-shell-v10";
+const CACHE = "capture-shell-v14";
 const SHELL = [
   "./",
-  "./capture.css",
-  "./capture.js",
+  "./app.css",
+  "./app.js",
+  "./outbox.js",
+  "./proposals.js",
+  "./ui.js",
   "./push-target.js",
   "./capture-icon.svg",
   "./manifest.webmanifest",
   "./capture-settings.json",
 ];
+// Skip the HTTP cache, or a new version could store the previous release's files.
+const fresh = path => new Request(path, { cache: "reload" });
 
 self.addEventListener("install", event => {
-  event.waitUntil(caches.open(CACHE).then(cache => cache.addAll(SHELL)).then(() => self.skipWaiting()));
+  event.waitUntil(caches.open(CACHE)
+    .then(cache => cache.addAll(SHELL.map(fresh)))
+    .then(() => self.skipWaiting()));
 });
 
 self.addEventListener("activate", event => {
@@ -31,6 +38,11 @@ self.addEventListener("fetch", event => {
       if (response.ok) caches.open(CACHE).then(cache => cache.put(request, response.clone()));
       return response;
     }).catch(() => caches.match(request)));
+    return;
+  }
+  // One page serves every screen, so all of them open offline.
+  if (request.mode === "navigate" && /^\/(history|proposals(\/.*)?)?$/.test(url.pathname)) {
+    event.respondWith(caches.match("./").then(cached => cached || fetch(request)));
     return;
   }
   event.respondWith(caches.match(request).then(cached => cached || fetch(request).then(response => {

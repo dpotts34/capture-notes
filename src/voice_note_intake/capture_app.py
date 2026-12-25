@@ -9,15 +9,16 @@ from .config import Config
 STATIC = Path(__file__).with_name("static")
 
 
-def add_capture_routes(app: web.Application, config: Config) -> None:
-    async def index(_request: web.Request) -> web.Response:
-        # The Proposals link is added by capture.js when the proposals API answers.
-        return web.Response(
-            text=(STATIC / "index.html").read_text(encoding="utf-8"),
-            content_type="text/html",
-            headers={"Cache-Control": "no-cache"},
-        )
+async def app_page(_request: web.Request) -> web.Response:
+    """The single page behind every address of the app; app.js shows the right screen."""
+    return web.Response(
+        text=(STATIC / "index.html").read_text(encoding="utf-8"),
+        content_type="text/html",
+        headers={"Cache-Control": "no-cache"},
+    )
 
+
+def add_capture_routes(app: web.Application, config: Config) -> None:
     async def asset(request: web.Request) -> web.FileResponse:
         name = request.path.removeprefix("/")
         headers = None
@@ -39,14 +40,19 @@ def add_capture_routes(app: web.Application, config: Config) -> None:
             }
         )
 
-    app.router.add_get("/", index)
+    app.router.add_get("/", app_page)
+    app.router.add_get("/history", app_page)
     for name in (
-        "capture.css",
-        "capture.js",
+        "app.css",
+        "app.js",
+        "outbox.js",
+        "proposals.js",
+        "ui.js",
         "push-target.js",
         "manifest.webmanifest",
         "service-worker.js",
         "capture-icon.svg",
+        "capture-icon.png",
     ):
         app.router.add_get(f"/{name}", asset)
     app.router.add_get("/capture-settings.json", settings)

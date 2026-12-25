@@ -2,7 +2,7 @@
 
 Captures become Markdown notes. A capture is a voice recording, typed text, or forwarded text or a link, the last with an optional typed or spoken comment. Intake saves voice audio, uses speech recognition for voice notes, formats captures with a language model, writes notes and thread indexes, then notifies through ntfy or, optionally, Web Push to the capture app.
 
-Captures arrive through the built-in [capture app](docs/quick-start.md#capture-app) (Record, Type, and Forward screens with an on-device outbox, installable on a phone's home screen) or through an HTTP upload API, for example from an iPhone Shortcut. Forwarded links can be fetched as page text through a Firecrawl-compatible service. A plugin can propose follow-up work for each capture, reviewed at `/proposals` and optionally carried out by a runner plugin.
+Captures arrive through the built-in [capture app](docs/quick-start.md#capture-app) (record, type or forward, then follow each note and decide on its proposals; with an on-device outbox, installable on a phone's home screen) or through an HTTP upload API, for example from an iPhone Shortcut. Forwarded links can be fetched as page text through a Firecrawl-compatible service. A plugin can propose follow-up work for each capture, reviewed in the app and optionally carried out by a runner plugin.
 
 Single-user intake. Linux, Python 3.13+. Notes go in the inbox folder of your vault (`Voice Inbox/` by default, set with `VOICE_INBOX`; thread indexes go in `VOICE_THREADS`). Bring your own speech-recognition, language-model, and ntfy services. This project does not install models or inference servers.
 
@@ -30,6 +30,6 @@ Develop reusable code here. Keep recordings, notes, credentials, settings, state
 
 ## Safety and license
 
-Loopback by default. No built-in authentication or TLS. Anyone who can reach the port can read proposals and thread previews, approve or skip proposals, and start runner plugins. Runner run tokens travel in clear text over plain HTTP, and the capture app needs HTTPS or localhost for recording, clipboard reading, and home-screen install. Requests from other web origins are refused. Trusted private networks only; never expose intake directly to the internet. See the [exposure warning](docs/quick-start.md#configure-and-start). Tests with local substitutes do not prove real inference or phone delivery.
+Loopback by default. No built-in authentication or TLS. Anyone who can reach the port can read proposals, captures and thread previews, approve or skip proposals, and start runner plugins. Runner run tokens travel in clear text over plain HTTP, and the capture app needs HTTPS or localhost for recording, clipboard reading, and home-screen install. Requests from other web origins are refused. Trusted private networks only; never expose intake directly to the internet. See the [exposure warning](docs/quick-start.md#configure-and-start). Tests with local substitutes do not prove real inference or phone delivery.
 
 Original code, docs, checks, proxies, and local patch contributions use [Apache-2.0](LICENSE). Copyright 2026 dpotts34. Upstream material keeps its own terms. See [NOTICE](NOTICE) and [credits](THIRD_PARTY_NOTICES.md). Models, external tools, and inference runtimes are not bundled and have separate licenses.

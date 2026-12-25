@@ -1,348 +1,175 @@
-(() => {
-  const list = document.querySelector("#proposal-list");
-  const detail = document.querySelector("#proposal-detail");
-  const message = document.querySelector("#proposal-message");
-  const when = (value) => value ? new Date(value).toLocaleString() : "";
-  const humanKind = (kind) => kind.replaceAll("_", " ");
-  let commentAudio = null;
+// Proposals, and how they join the captures they came from into one history.
+import { displayStatus } from "./outbox.js";
+import { when } from "./ui.js";
 
-  // Spoken comment, recorded in the page like the capture app's Record screen.
-  function setupCommentRecorder() {
-    const start = document.querySelector("#record-comment");
-    const stop = document.querySelector("#stop-comment");
-    const discard = document.querySelector("#discard-comment");
-    const preview = document.querySelector("#comment-preview");
-    const status = document.querySelector("#comment-recording-status");
-    let recorder = null;
-    let stream = null;
+export const KIND = {
+  research_note: "Research note",
+  learning_material: "Learning material",
+  project_update: "Project update",
+  reminder: "Reminder",
+};
+export const RESULT = {
+  research_note: "Research note ready",
+  learning_material: "Learning material ready",
+  project_update: "Project updated",
+  reminder: "Reminder sent",
+};
+export const kindName = kind => KIND[kind] || kind.replaceAll("_", " ");
+export const resultName = kind => RESULT[kind] || "Finished";
+export const canDecide = proposal => ["pending", "expired", "failed"].includes(proposal.status);
 
-    function show(blob) {
-      if (preview.src) URL.revokeObjectURL(preview.src);
-      preview.removeAttribute("src");
-      preview.hidden = !blob;
-      discard.hidden = !blob;
-      if (blob) preview.src = URL.createObjectURL(blob);
+// null when the server has no proposals feature.
+export async function fetchProposals() {
+  const response = await fetch("/v1/proposals?status=all", { cache: "no-store" });
+  if (response.status === 404) return null;
+  if (!response.ok) throw new Error("Could not load proposals.");
+  return (await response.json()).proposals;
+}
+
+export async function fetchProposal(id) {
+  const response = await fetch(`/v1/proposals/${encodeURIComponent(id)}`, { cache: "no-store" });
+  if (!response.ok) throw new Error(response.status === 404 ? "Proposal not found." : "Could not load the proposal.");
+  return response.json();
+}
+
+// ---- One entry per note: a capture, or a vault note, with the proposals made from it
+
+export const entryUrl = entry =>
+  entry.notePath ? `/?note=${encodeURIComponent(entry.notePath)}` : `/?capture=${encodeURIComponent(entry.id)}`;
+export const urlFor = proposal =>
+  entryUrl(proposal.request_id ? { id: proposal.request_id } : { notePath: proposal.note_path });
+
+export function historyEntries(captures, proposals) {
+  const entries = new Map();
+  for (const capture of captures) {
+    entries.set(capture.requestId, { id: capture.requestId, capture, at: capture.createdAt, proposals: [] });
+  }
+  for (const proposal of proposals) {
+    const key = proposal.request_id || `note:${proposal.note_path}`;
+    let entry = entries.get(key);
+    if (!entry) {
+      entry = { id: key, capture: null, notePath: proposal.request_id ? null : proposal.note_path, at: proposal.created_at, proposals: [] };
+      entries.set(key, entry);
     }
+    entry.proposals.push(proposal);
+    if (!entry.capture && proposal.created_at > entry.at) entry.at = proposal.created_at;
+  }
+  for (const entry of entries.values()) entry.proposals.sort((a, b) => a.created_at.localeCompare(b.created_at));
+  return [...entries.values()].sort((a, b) => b.at.localeCompare(a.at));
+}
 
-    start.addEventListener("click", async () => {
-      if (!navigator.mediaDevices?.getUserMedia || !window.MediaRecorder) {
-        status.textContent = "Audio recording is not available in this browser.";
-        return;
-      }
-      try {
-        stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-        const mimeType = ["audio/mp4", "audio/webm"].find((type) => MediaRecorder.isTypeSupported(type));
-        recorder = new MediaRecorder(stream, mimeType ? { mimeType } : undefined);
-        const chunks = [];
-        recorder.addEventListener("dataavailable", (event) => {
-          if (event.data.size) chunks.push(event.data);
-        });
-        recorder.addEventListener("stop", () => {
-          const type = recorder.mimeType || chunks[0]?.type || "audio/mp4";
-          const blob = new Blob(chunks, { type: type.startsWith("audio/") ? type : "audio/mp4" });
-          commentAudio = blob.size ? blob : null;
-          show(commentAudio);
-          status.textContent = commentAudio ? "Spoken comment ready." : "Nothing was recorded.";
-          stream?.getTracks().forEach((track) => track.stop());
-          stream = null;
-          recorder = null;
-          start.disabled = false;
-          stop.disabled = true;
-        });
-        recorder.start();
-        start.disabled = true;
-        stop.disabled = false;
-        status.textContent = "Recording…";
-      } catch (_error) {
-        stream?.getTracks().forEach((track) => track.stop());
-        stream = null;
-        status.textContent = "Could not access the microphone. Check microphone permission and try again.";
-      }
-    });
-    stop.addEventListener("click", () => {
-      if (recorder?.state === "recording") recorder.stop();
-    });
-    discard.addEventListener("click", () => {
-      commentAudio = null;
-      show(null);
-      status.textContent = "";
-    });
-    return () => {
-      commentAudio = null;
-      show(null);
-      status.textContent = "";
+// An approved reminder is still to come; without a runner, approval is the end.
+const underWay = proposal => proposal.status === "running" || (proposal.status === "approved" && proposal.kind === "reminder");
+const withStatus = (entry, ...statuses) => entry.proposals.findLast(proposal => statuses.includes(proposal.status));
+
+// Who has to act next: "you", the server or a runner ("work"), or nobody ("done").
+export function entryGroup(entry) {
+  if (entry.capture?.status === "failed" || withStatus(entry, "pending", "failed")) return "you";
+  if ((entry.capture && entry.capture.status !== "completed") || entry.proposals.some(underWay)) return "work";
+  return "done";
+}
+
+export function captureText(capture) {
+  if (capture.form === "typed") return capture.text;
+  if (capture.form === "forwarded") return capture.comment || capture.transcript || capture.forwardedText;
+  return capture.transcript || noteName(capture.notePath) || "Voice note";
+}
+export const noteName = path => (path ? path.split("/").at(-1).replace(/\.md$/, "") : "");
+
+export const entryTitle = entry =>
+  (entry.capture && (captureText(entry.capture) || entry.capture.previewText || "Capture")) || entry.proposals.at(-1).reason;
+
+// Where a note stands, in a few words, and how to show it.
+export function entryState(entry, runnerLabel) {
+  const { capture } = entry;
+  if (capture?.status === "failed") return [displayStatus(capture), "error"];
+  if (capture && capture.status !== "completed") return [displayStatus(capture)];
+  const waiting = entry.proposals.filter(proposal => proposal.status === "pending").length;
+  if (waiting) return [waiting > 1 ? `${waiting} proposals` : "Proposal", "ask"];
+  const proposal = withStatus(entry, "failed") || withStatus(entry, "running") || withStatus(entry, "approved") ||
+    entry.proposals.findLast(item => item.status !== "revised");
+  if (!proposal) return ["Note written"];
+  switch (proposal.status) {
+    case "failed": return ["Run failed", "error"];
+    case "running": return [`${runnerLabel(proposal.runner)} is working on it`];
+    case "approved": return [approvedText(proposal)];
+    case "done": return [resultName(proposal.kind)];
+    case "skipped": return ["Proposal skipped"];
+    case "expired": return ["Proposal expired"];
+    default: return [`Proposal ${proposal.status}`];
+  }
+}
+export const approvedText = proposal =>
+  proposal.kind === "reminder" ? `Reminder set for ${when(proposal.proposed_at)}` : "Proposal approved";
+
+// ---- Proposal text, laid out for reading. Only layout changes, never words.
+
+const bullet = line => /^\s*[-*•]\s+/.test(line);
+const unbullet = line => line.replace(/^\s*[-*•]\s+/, "");
+
+// "Intro: 1) first; 2) second. Then more." as an intro, items and an ending.
+function numberedRun(text) {
+  const parts = text.split(/(?:^|\s)(?=\d{1,2}[).]\s)/);
+  const first = parts.findIndex(part => /^1[).]\s/.test(part));
+  const run = first < 0 ? [] : parts.slice(first);
+  if (run.length < 2 || !run.every((part, index) => part.startsWith(`${index + 1}`) && /^\d+[).]\s/.test(part))) return null;
+  const items = run.map(part => part.replace(/^\d+[).]\s+/, "").trim());
+  const ending = items.at(-1).match(/^([\s\S]*?[.!?])\s+(\p{Lu}[\s\S]*)$/u);
+  if (ending) items[items.length - 1] = ending[1];
+  return { before: parts.slice(0, first).join(" ").trim(), items: items.map(item => item.replace(/[;,]$/, "")), after: ending?.[2] || "" };
+}
+
+// [{ type: "text", text } | { type: "bullets" | "numbers", items }]
+export function layoutText(text) {
+  const blocks = [];
+  for (const paragraph of text.trim().split(/\n\s*\n/)) {
+    let lines = [];
+    let bullets = [];
+    const flushText = () => {
+      const joined = lines.join("\n").trim();
+      lines = [];
+      if (!joined) return;
+      const run = numberedRun(joined);
+      if (!run) return blocks.push({ type: "text", text: joined });
+      if (run.before) blocks.push({ type: "text", text: run.before });
+      blocks.push({ type: "numbers", items: run.items });
+      if (run.after) blocks.push({ type: "text", text: run.after });
     };
-  }
-  let clearCommentAudio = () => {};
-
-  async function loadList() {
-    const status = document.querySelector("#proposal-filter").value;
-    const response = await fetch(`/v1/proposals?status=${encodeURIComponent(status)}`);
-    if (!response.ok) throw new Error("Could not load proposals.");
-    const payload = await response.json();
-    list.replaceChildren();
-    if (!payload.proposals.length) {
-      message.textContent = "No proposals to show.";
-      return;
-    }
-    message.textContent = "";
-    for (const proposal of payload.proposals) {
-      const item = document.createElement("li");
-      const link = document.createElement("a");
-      link.href = `/proposals/${encodeURIComponent(proposal.proposal_id)}`;
-      link.textContent = `${humanKind(proposal.kind)}: ${proposal.reason}`;
-      const state = document.createElement("span");
-      state.textContent = ` — ${proposal.status}${proposal.proposed_at ? ` · ${when(proposal.proposed_at)}` : ""}`;
-      item.append(link, state);
-      list.append(item);
-    }
-  }
-
-  function localDateTime(value) {
-    const date = new Date(value);
-    const local = new Date(date.getTime() - date.getTimezoneOffset() * 60000);
-    return local.toISOString().slice(0, 16);
-  }
-
-  // Web links always open; other schemes only when the deployment lists them
-  // (an app on the device that opens its own session links).
-  const linkSchemes = fetch("/capture-settings.json")
-    .then((response) => (response.ok ? response.json() : {}))
-    .then((settings) => new Set(["http:", "https:", ...(settings.session_link_schemes || []).map((scheme) => `${scheme}:`)]))
-    .catch(() => new Set(["http:", "https:"]));
-
-  // A session reference opens as a link when its scheme is allowed, and is
-  // always shown with a copy button so it can be opened by hand.
-  async function setSessionLink(fieldSelector, linkSelector, value, label) {
-    const field = document.querySelector(fieldSelector);
-    const link = document.querySelector(linkSelector);
-    const text = field.querySelector(".session-ref");
-    const copy = field.querySelector(".copy-session");
-    field.hidden = true;
-    link.hidden = true;
-    link.removeAttribute("href");
-    if (!value) return;
-    let allowed = false;
-    try {
-      const sessionUrl = new URL(value);
-      if ((await linkSchemes).has(sessionUrl.protocol)) {
-        link.href = sessionUrl.href;
-        if (label) link.textContent = label;
-        link.hidden = false;
-        allowed = true;
-      }
-    } catch (_) {
-      // Not a URL: shown as text only.
-    }
-    text.textContent = value;
-    text.hidden = allowed;
-    copy.hidden = !navigator.clipboard;
-    copy.onclick = async () => {
-      try {
-        await navigator.clipboard.writeText(value);
-        copy.textContent = "Copied";
-      } catch (_) {
-        copy.textContent = "Copy failed";
-      }
+    const flushBullets = () => {
+      if (bullets.length) blocks.push({ type: "bullets", items: bullets });
+      bullets = [];
     };
-    field.hidden = false;
-  }
-
-  // One select per list the runner offers; the remembered choice wins, then the
-  // runner's default, then the first entry.
-  function choiceField(labelText, id, choices, remembered, fallback) {
-    const label = document.createElement("label");
-    label.htmlFor = id;
-    label.textContent = labelText;
-    const select = document.createElement("select");
-    select.id = id;
-    for (const choice of choices) {
-      const option = document.createElement("option");
-      option.value = choice;
-      option.textContent = choice;
-      select.append(option);
-    }
-    select.value = [remembered, fallback].find((value) => choices.includes(value)) ?? choices[0];
-    return [label, select];
-  }
-
-  function runnerOptions(name, runner, index, last) {
-    const group = document.createElement("fieldset");
-    group.className = "runner-options";
-    group.dataset.runner = name;
-    const legend = document.createElement("legend");
-    legend.textContent = `Run with ${runner.label || name}`;
-    group.append(legend);
-    const pickers = {};
-    for (const [key, labelText, choices, fallback] of [
-      ["model", "Model", runner.models || [], runner.default_model],
-      ["effort", "Effort", runner.efforts || [], runner.default_effort],
-    ]) {
-      if (!choices.length) continue;
-      const [label, select] = choiceField(labelText, `runner-${key}-${index}`, choices, last?.[key], fallback);
-      group.append(label, select);
-      pickers[key] = select;
-    }
-    return [group, pickers];
-  }
-
-  async function loadDetail() {
-    const id = detail.dataset.proposalId || location.pathname.split("/").pop();
-    detail.dataset.proposalId = id;
-    const response = await fetch(`/v1/proposals/${encodeURIComponent(id)}`);
-    if (!response.ok) throw new Error(response.status === 404 ? "Proposal not found." : "Could not load proposal.");
-    const proposal = await response.json();
-    document.querySelector("#proposal-content").hidden = false;
-    document.querySelector("#proposal-kind").textContent = humanKind(proposal.kind);
-    document.querySelector("#proposal-status").textContent = `Status: ${proposal.status}`;
-    document.querySelector("#proposal-reason").textContent = proposal.reason;
-    document.querySelector("#proposal-text").textContent = proposal.content;
-    const captureField = document.querySelector("#capture-link-field");
-    const notePathField = document.querySelector("#note-path-field");
-    if (proposal.capture_url) {
-      document.querySelector("#capture-link").href = proposal.capture_url;
-      captureField.hidden = false;
-      notePathField.hidden = true;
-    } else {
-      captureField.hidden = true;
-      notePathField.hidden = false;
-      document.querySelector("#note-path").textContent = proposal.note_path || "Unknown";
-    }
-    setSessionLink(
-      "#proposer-session-field",
-      "#proposer-session-link",
-      proposal.proposer_session_ref,
-      "Open proposer session",
-    );
-    setSessionLink(
-      "#runner-session-field",
-      "#runner-session-link",
-      proposal.runner_session_ref,
-      "Open run session",
-    );
-
-    const resultField = document.querySelector("#result-field");
-    const resultLink = document.querySelector("#result-link");
-    resultField.hidden = !proposal.result_note_path;
-    resultLink.removeAttribute("href");
-    if (proposal.result_note_path) {
-      resultLink.href = `obsidian://open?file=${encodeURIComponent(proposal.result_note_path)}`;
-    }
-    const runError = document.querySelector("#run-error");
-    runError.hidden = !proposal.run_error;
-    runError.textContent = proposal.run_error || "";
-
-    const reminderField = document.querySelector("#reminder-time-field");
-    const reminderTime = document.querySelector("#reminder-time");
-    reminderField.hidden = proposal.kind !== "reminder";
-    reminderTime.value = proposal.proposed_at && proposal.status !== "expired"
-      ? localDateTime(proposal.proposed_at)
-      : "";
-    reminderTime.required = proposal.kind === "reminder" && proposal.status === "expired";
-    const history = document.querySelector("#proposal-history");
-    history.replaceChildren();
-    for (const comment of proposal.comments) {
-      const item = document.createElement("li");
-      item.textContent = `${comment.comment_type} · ${when(comment.created_at)}: ${comment.text}`;
-      history.append(item);
-    }
-
-    const runners = Object.entries(proposal.runners || {});
-    const available = runners.filter(([, runner]) => runner.available === true);
-    const runnable = proposal.kind !== "reminder";
-    const retry = proposal.status === "failed" && runnable;
-    const active = proposal.status === "pending" || proposal.status === "expired" || retry;
-    const form = document.querySelector("#proposal-decision");
-    form.hidden = !active;
-    if (!active) return;
-
-    const controls = document.querySelector("#runner-controls");
-    const choiceMessage = document.querySelector("#runner-choice-message");
-    const approvePlain = document.querySelector("#approve-plain");
-    const skip = document.querySelector("#skip-proposal");
-    const revise = document.querySelector("#revise-proposal");
-    // With no runner plug-in there is nothing to run: approving only records the decision.
-    const recordOnly = runnable && runners.length === 0 && !retry;
-    choiceMessage.hidden = !runnable || available.length > 0;
-    choiceMessage.textContent = !choiceMessage.hidden
-      ? (recordOnly
-        ? "No runner plug-in is configured, so approving only records your decision."
-        : "No runner is currently available.")
-      : "";
-    approvePlain.hidden = retry || !(proposal.kind === "reminder" || recordOnly);
-    skip.hidden = proposal.status !== "pending" || retry;
-    revise.hidden = proposal.status !== "pending" || retry;
-
-    controls.replaceChildren();
-    form.querySelectorAll(".runner-action").forEach((button) => button.remove());
-    const pickers = new Map();
-    if (runnable) {
-      available.forEach(([name, runner], index) => {
-        const [group, picked] = runnerOptions(name, runner, index, proposal.last_runner_options?.[name]);
-        if (Object.keys(picked).length) {
-          controls.append(group);
-          pickers.set(name, picked);
-        }
-        const button = document.createElement("button");
-        button.type = "submit";
-        button.name = "action";
-        button.value = retry ? "retry" : "approve";
-        button.className = "runner-action";
-        button.dataset.runner = name;
-        button.textContent = `${retry ? "Retry" : "Approve"} with ${runner.label || name}`;
-        skip.before(button);
-      });
-    }
-
-    form.onsubmit = async (event) => {
-      event.preventDefault();
-      const submitter = event.submitter;
-      const action = submitter.value;
-      const runnerName = submitter.dataset.runner;
-      const body = new FormData();
-      body.set("action", action);
-      body.set("comment", document.querySelector("#proposal-comment").value);
-      if (runnerName) {
-        body.set("runner", runnerName);
-        const picked = pickers.get(runnerName) || {};
-        if (picked.model) body.set("model", picked.model.value);
-        if (picked.effort) body.set("effort", picked.effort.value);
+    for (const line of paragraph.split("\n")) {
+      if (bullet(line)) {
+        flushText();
+        bullets.push(unbullet(line));
+      } else {
+        flushBullets();
+        lines.push(line);
       }
-      if (commentAudio) {
-        body.set("audio", commentAudio, `comment.${commentAudio.type.includes("webm") ? "webm" : "m4a"}`);
-      }
-      if (action === "approve" && proposal.kind === "reminder" && reminderTime.value) {
-        body.set("proposed_at", new Date(reminderTime.value).toISOString());
-      }
-      const buttons = form.querySelectorAll('button[type="submit"]');
-      buttons.forEach((button) => { button.disabled = true; });
-      try {
-        const result = await fetch(`/v1/proposals/${encodeURIComponent(id)}/decision`, { method: "POST", body });
-        if (!result.ok) throw new Error(await result.text() || "Could not save decision.");
-        const saved = await result.json();
-        clearCommentAudio();
-        if (action === "revise" && saved.proposal_id) {
-          location.assign(`/proposals/${encodeURIComponent(saved.proposal_id)}`);
-          return;
-        }
-        message.textContent = !runnerName
-          ? "Decision saved."
-          : retry
-            ? "Retry started."
-            : "Run started.";
-        await loadDetail();
-      } catch (error) {
-        message.textContent = error.message;
-        buttons.forEach((button) => { button.disabled = false; });
-      }
-    };
+    }
+    flushText();
+    flushBullets();
   }
+  return blocks;
+}
 
-  if (list) {
-    document.querySelector("#proposal-filter").addEventListener("change", () => loadList().catch((error) => { message.textContent = error.message; }));
-    loadList().catch((error) => { message.textContent = error.message; });
-  } else if (detail) {
-    clearCommentAudio = setupCommentRecorder();
-    loadDetail().catch((error) => { message.textContent = error.message; });
+// A proposer may end the text with "Questions for you:" and one "- " line each.
+export function splitQuestions(content) {
+  const match = content.match(/(?:^|\n)[ \t]*Questions for you:[ \t]*\n([\s\S]+)$/i);
+  const lines = match ? match[1].split("\n").filter(line => line.trim()) : [];
+  if (!lines.length || !lines.every(bullet)) return { text: content, questions: [] };
+  return { text: content.slice(0, match.index).trim(), questions: lines.map(unbullet) };
+}
+
+// Web links always open; other schemes only when the deployment lists them
+// (an app on the device that opens its own session links).
+export function sessionLink(reference, schemes) {
+  try {
+    const url = new URL(reference);
+    return ["http:", "https:", ...schemes.map(scheme => `${scheme}:`)].includes(url.protocol) ? url.href : null;
+  } catch (_error) {
+    return null;
   }
-})();
+}
+export const noteLink = path => `obsidian://open?file=${encodeURIComponent(path)}`;

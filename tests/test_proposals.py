@@ -449,16 +449,21 @@ async def test_browser_can_edit_reminder_approve_and_skip(
                     browser_context = await browser.new_context(timezone_id="UTC")
                     page = await browser_context.new_page()
                     await page.goto(str(client.make_url("/proposals")))
-                    await page.get_by_role("heading", name="Proposals").wait_for()
-                    await page.get_by_role(
-                        "link", name="reminder: Return to this thought"
-                    ).click()
-                    await page.get_by_label("Reminder time").fill("2029-04-03T12:30")
-                    await page.get_by_label("Comment (optional)").fill(
+                    # One note with two proposals is one row; its timeline has both.
+                    await page.get_by_role("heading", name="1 needs you").wait_for()
+                    await page.get_by_role("link", name="2 proposals").click()
+                    steps = page.locator("#note-steps li")
+                    await (
+                        steps.filter(has_text="Return to this thought")
+                        .get_by_role("link", name="Review proposal")
+                        .click()
+                    )
+                    await page.get_by_label("Remind me").fill("2029-04-03T12:30")
+                    await page.get_by_role("textbox", name="Add a comment").fill(
                         "I will revisit this."
                     )
-                    await page.get_by_role("button", name="Approve").click()
-                    await page.get_by_text("Decision saved.").wait_for()
+                    await page.get_by_role("button", name="Set reminder").click()
+                    await page.get_by_text("Reminder set.").wait_for()
                     current = None
                     for _ in range(100):
                         current = await (
@@ -475,18 +480,23 @@ async def test_browser_can_edit_reminder_approve_and_skip(
                         event for event in events if event["title"] == "Reminder"
                     ]
                     assert len(reminder_events) == 1
+                    # A decided reminder shows its time as text, not as an input.
+                    await page.goto(
+                        str(client.make_url(f"/proposals/{reminder['proposal_id']}"))
+                    )
+                    await page.get_by_text("Reminder sent Jan 1, 2030").wait_for()
+                    assert await page.get_by_label("Remind me").count() == 0
                     assert request_id in reminder_events[0]["click"]
                     assert "Continue the research." in reminder_events[0]["message"]
 
                     await page.goto(str(client.make_url("/proposals")))
-                    await page.get_by_role(
-                        "link", name="research note: Read later"
-                    ).click()
-                    await page.get_by_label("Comment (optional)").fill(
+                    await page.locator("#history-list a").click()
+                    await page.get_by_role("link", name="Review proposal").click()
+                    await page.get_by_role("textbox", name="Add a comment").fill(
                         "Skip this for now."
                     )
                     await page.get_by_role("button", name="Skip").click()
-                    await page.get_by_text("Decision saved.").wait_for()
+                    await page.get_by_text("You skipped it").wait_for()
                     skipped = await (
                         await client.get(f"/v1/proposals/{research['proposal_id']}")
                     ).json()
@@ -876,14 +886,15 @@ async def test_browser_offers_runners_for_learning_and_project_updates(
                             )
                         )
                         await page.get_by_text(
-                            proposal["kind"].replace("_", " ")
+                            proposal["kind"].replace("_", " ").capitalize()
                         ).first.wait_for()
                         await page.get_by_role(
                             "button", name="Approve with Coding agent"
                         ).wait_for()
-                        assert await page.get_by_role(
+                        await page.get_by_label("Run with").select_option("chat")
+                        await page.get_by_role(
                             "button", name="Approve with Chat assistant"
-                        ).is_visible()
+                        ).wait_for()
                         assert (
                             await page.get_by_role(
                                 "button", name="Approve", exact=True
@@ -1081,15 +1092,9 @@ async def test_browser_preselects_last_runner_choices(available_config, monkeypa
                         "test-provider/small",
                         "test-provider/large",
                     ]
-                    assert (
-                        await page.get_by_role(
-                            "button", name="Approve with Chat assistant"
-                        ).count()
-                        == 0
-                    )
-                    await page.get_by_role(
-                        "button", name="Approve with Coding agent"
-                    ).click()
+                    # Only one runner is available, so there is nothing to choose.
+                    assert await page.get_by_label("Run with").count() == 0
+                    await page.get_by_role("button", name="Approve", exact=True).click()
                     await page.get_by_text("Run started.").wait_for()
                     for _ in range(200):
                         if len(runner.calls) == 2:
@@ -1375,33 +1380,32 @@ async def test_browser_builds_runner_controls_from_capabilities(
                 await page.goto(
                     str(client.make_url(f"/proposals/{proposal['proposal_id']}"))
                 )
-                alpha = page.get_by_role("group", name="Run with Alpha agent")
-                await alpha.wait_for()
-                assert await alpha.get_by_label("Model").input_value() == "a-2"
-                assert await alpha.get_by_label("Effort").input_value() == "high"
-                assert await alpha.get_by_label("Model").locator(
-                    "option"
-                ).all_text_contents() == ["a-1", "a-2"]
-                beta = page.get_by_role("group", name="Run with Beta")
-                assert await beta.get_by_label("Model").input_value() == "b-1"
-                assert await beta.get_by_label("Effort").count() == 0
-                assert (
-                    await page.get_by_role(
-                        "group", name="Run with Plain assistant"
-                    ).count()
-                    == 0
-                )
-                for label in ("Alpha agent", "Beta", "Plain assistant"):
-                    await page.get_by_role(
-                        "button", name=f"Approve with {label}"
-                    ).wait_for()
-                assert await page.get_by_text("Offline tool").count() == 0
-                assert (
-                    await page.get_by_role("button", name="Approve", exact=True).count()
-                    == 0
-                )
-
-                await beta.get_by_label("Model").select_option("b-2")
+                run_with = page.get_by_label("Run with")
+                model, effort = page.get_by_label("Model"), page.get_by_label("Effort")
+                await run_with.wait_for()
+                assert await run_with.locator("option").all_text_contents() == [
+                    "Alpha agent",
+                    "Beta",
+                    "Plain assistant",
+                ]
+                assert await model.input_value() == "a-2"
+                assert await effort.input_value() == "high"
+                assert await model.locator("option").all_text_contents() == [
+                    "a-1",
+                    "a-2",
+                ]
+                await page.get_by_role(
+                    "button", name="Approve with Alpha agent"
+                ).wait_for()
+                await run_with.select_option("plain")
+                await page.get_by_role(
+                    "button", name="Approve with Plain assistant"
+                ).wait_for()
+                assert await model.count() == await effort.count() == 0
+                await run_with.select_option("beta")
+                assert await model.input_value() == "b-1"
+                assert await effort.count() == 0
+                await model.select_option("b-2")
                 await page.get_by_role("button", name="Approve with Beta").click()
                 await page.get_by_text("Run started.").wait_for()
                 for _ in range(200):
@@ -1415,18 +1419,20 @@ async def test_browser_builds_runner_controls_from_capabilities(
                 assert plugin.calls[0][1]["model"] == "b-2"
                 assert "effort" not in plugin.calls[0][1]
 
-                await page.reload()
+                # The failed run waits on the timeline, and can be retried or skipped.
+                await page.get_by_text("The run failed").wait_for(timeout=10000)
+                await page.get_by_role("link", name="Review run").click()
+                await run_with.select_option("beta")
                 await page.get_by_role("button", name="Retry with Beta").wait_for()
+                assert await model.input_value() == "b-2"
+                assert await page.get_by_role("button", name="Revise").count() == 0
+                await page.get_by_role("button", name="Skip").click()
+                await page.get_by_text("You skipped it").wait_for()
                 assert (
-                    await page.get_by_role("button", name="Approve with Beta").count()
-                    == 0
-                )
-                assert (
-                    await page.get_by_role("group", name="Run with Beta")
-                    .get_by_label("Model")
-                    .input_value()
-                    == "b-2"
-                )
+                    await (
+                        await client.get(f"/v1/proposals/{proposal['proposal_id']}")
+                    ).json()
+                )["status"] == "skipped"
             finally:
                 await browser.close()
 
@@ -1452,9 +1458,9 @@ async def test_browser_approve_without_a_runner_plugin_records_the_decision(
                 await page.get_by_text(
                     "approving only records your decision"
                 ).wait_for()
-                assert await page.get_by_role("group").count() == 0
+                assert await page.get_by_label("Run with").count() == 0
                 await page.get_by_role("button", name="Approve", exact=True).click()
-                await page.get_by_text("Decision saved.").wait_for()
+                await page.get_by_text("Proposal approved").wait_for()
                 saved = await (
                     await client.get(f"/v1/proposals/{proposal['proposal_id']}")
                 ).json()
@@ -1502,8 +1508,8 @@ async def test_browser_links_only_web_session_references(available_config, monke
                     await page.goto(
                         str(client.make_url(f"/proposals/{proposal['proposal_id']}"))
                     )
-                    await page.get_by_text("Status: running").wait_for()
-                    link = page.get_by_role("link", name="Open run session")
+                    await page.get_by_text("Research note, running").wait_for()
+                    link = page.get_by_role("link", name="Open run")
                     assert await link.count() == (1 if linked else 0), reference
                     if linked:
                         assert await link.get_attribute("href") == reference
@@ -1703,7 +1709,7 @@ async def test_expiry_and_expired_approvals_preserve_runner_rules(
 
 
 @pytest.mark.asyncio
-async def test_browser_badge_past_filter_and_expired_reminder_approval(
+async def test_browser_needs_you_count_and_expired_reminder_approval(
     available_config, monkeypatch
 ):
     playwright_api = pytest.importorskip("playwright.async_api")
@@ -1774,46 +1780,54 @@ async def test_browser_badge_past_filter_and_expired_reminder_approval(
                 try:
                     page = await browser.new_page(timezone_id="UTC")
 
-                    async def slow_count(route):
+                    requests = 0
+
+                    async def slow_list(route):
+                        nonlocal requests
+                        requests += 1
                         await asyncio.sleep(0.3)
                         await route.continue_()
 
                     # A slow server lets focus and visibility refreshes overlap
                     # the initial one, as on a phone opening the app.
-                    await page.route("**/v1/proposals?status=pending", slow_count)
+                    await page.route("**/v1/proposals?status=all", slow_list)
                     await page.goto(str(client.make_url("/")))
                     await page.evaluate(
                         "window.dispatchEvent(new Event('focus'));"
                         "document.dispatchEvent(new Event('visibilitychange'));"
                         "window.dispatchEvent(new Event('focus'));"
                     )
-                    proposals_link = page.get_by_role("link", name="Proposals 1")
-                    await proposals_link.wait_for()
-                    await page.wait_for_timeout(700)
-                    assert (
-                        await page.locator('.topbar a[href="/proposals"]').count() == 1
+                    await page.get_by_label("1 need you").wait_for()
+                    assert requests <= 2
+                    await page.get_by_role("link", name="History").click()
+                    await page.get_by_role("heading", name="1 needs you").wait_for()
+                    await page.locator("#history-list a").click()
+                    # The timeline names each proposal, as the note has several.
+                    steps = page.locator("#note-steps li")
+                    await (
+                        steps.filter(has_text="Expired reminder")
+                        .get_by_role("link", name="Review proposal")
+                        .click()
                     )
-                    assert await proposals_link.get_attribute("href") == "/proposals"
-                    await proposals_link.click()
-                    await page.get_by_role("heading", name="Proposals").wait_for()
-                    await page.get_by_label("Show").select_option("past")
-                    await page.get_by_role(
-                        "link", name="reminder: Expired reminder"
-                    ).wait_for()
-                    assert (
-                        await page.get_by_text("project update: Still pending").count()
-                        == 0
-                    )
-                    await page.get_by_role(
-                        "link", name="reminder: Expired reminder"
-                    ).click()
-                    await page.get_by_text("Status: expired").wait_for()
-                    time_input = page.get_by_label("Reminder time")
+                    await page.get_by_text("Reminder, expired").wait_for()
+                    time_input = page.get_by_label("Remind me")
                     assert await time_input.input_value() == ""
                     assert await page.get_by_role("button", name="Skip").count() == 0
+                    approve = page.get_by_role("button", name="Set reminder")
+                    await approve.click()
+                    await page.get_by_text("Choose a time for the reminder.").wait_for()
                     await time_input.fill("2030-01-01T02:00")
-                    await page.get_by_role("button", name="Approve").click()
-                    await page.get_by_text("Status: approved").wait_for()
+                    await approve.click()
+                    await page.get_by_text(
+                        "Reminder set for Jan 1, 2030, 2:00 AM"
+                    ).wait_for()
+                    # History keeps the chosen tab when coming back from a note.
+                    await page.goto(str(client.make_url("/history")))
+                    await page.get_by_role("button", name="All", exact=True).click()
+                    await page.locator("#history-list a").click()
+                    await page.get_by_text("Expired reminder").wait_for()
+                    await page.go_back()
+                    await page.locator('[data-tab="all"][aria-pressed="true"]').wait_for()
                     assert (
                         store.get_proposal(expired_reminder["proposal_id"])["status"]
                         == "approved"

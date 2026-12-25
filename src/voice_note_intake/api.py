@@ -4,7 +4,7 @@ import asyncio
 import hashlib
 import uuid
 from dataclasses import asdict
-from pathlib import PurePath
+from pathlib import Path, PurePath
 from urllib.parse import urlsplit
 
 from aiohttp import web
@@ -12,6 +12,7 @@ from aiohttp import web
 from .config import Config
 from .spool import EmptyUpload, UploadTooLarge, durable_unlink, spool_stream
 from .store import Job, JobStore, SpoolIntegrityError
+from .writer import InboxWriter
 
 CONFIG_KEY = web.AppKey("config", Config)
 STORE_KEY = web.AppKey("store", JobStore)
@@ -73,6 +74,7 @@ def create_api(config: Config, store: JobStore) -> web.Application:
     app.router.add_post("/v1/voice-notes", _upload)
     app.router.add_get("/v1/threads", _get_threads)
     app.router.add_get("/v1/jobs/{request_id}", _get_job)
+    app.router.add_post("/v1/jobs/{request_id}/retry", _retry_job)
     return app
 
 
@@ -287,7 +289,43 @@ async def _get_job(request: web.Request) -> web.Response:
     job = request.app[STORE_KEY].get(request_id)
     if job is None:
         raise web.HTTPNotFound()
-    return web.json_response(_job_json(job))
+    data = _job_json(job)
+    data["transcript"] = await asyncio.to_thread(_transcript, job)
+    return web.json_response(data)
+
+
+def _transcript(job: Job) -> str | None:
+    """What speech recognition heard in the recording, once it has run."""
+    if not job.transcript_path:
+        return None
+    try:
+        return Path(job.transcript_path).read_text(encoding="utf-8").strip() or None
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+async def _retry_job(request: web.Request) -> web.Response:
+    try:
+        request_id = _uuid(request.match_info["request_id"])
+    except ValueError:
+        raise web.HTTPBadRequest(text="invalid request ID")
+    store = request.app[STORE_KEY]
+    job = store.get(request_id)
+    if job is None:
+        raise web.HTTPNotFound()
+    if job.status != "failed":
+        raise web.HTTPConflict(text="only failed captures can be retried")
+    writer = InboxWriter(request.app[CONFIG_KEY])
+    try:
+        note_sha256 = await asyncio.to_thread(writer.current_note_sha256, job)
+    except (OSError, ValueError) as error:
+        raise web.HTTPServiceUnavailable(text="the saved note could not be read") from error
+    retried = await asyncio.to_thread(store.retry_failed, request_id, note_sha256)
+    if retried is None:
+        raise web.HTTPConflict(text="only failed captures can be retried")
+    if wake := request.app.get(WAKE_KEY):
+        wake()
+    return web.json_response(_job_json(retried), status=202)
 
 
 async def _get_threads(request: web.Request) -> web.Response:

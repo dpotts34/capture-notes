@@ -1028,3 +1028,108 @@ async def test_missing_ntfy_evidence_leaves_completion_retryable(services, tmp_p
     saved = store.get(item.request_id)
     assert saved.status == "writing" and saved.notification_event_id is None
     assert saved.retry_count == 1
+
+
+@pytest.mark.asyncio
+async def test_retry_reprocesses_a_failed_capture_and_notifies_again(services, tmp_path: Path):
+    server, seen = services
+    config = make_config(tmp_path, server)
+    store = JobStore(config.state_dir / "jobs.sqlite3")
+    item = make_job(config)
+    store.create_or_get(item)
+    asr_url, broken = config.asr_url, replace(config, asr_url=str(server.make_url("/down")))
+    async with ExternalClients(broken) as clients:
+        worker = Worker(broken, store, clients, InboxWriter(broken))
+        await worker.run_once()
+        await worker.run_once()
+    failed = store.get(item.request_id)
+    assert failed.status == "failed" and failed.error_stage == "transcribe"
+    assert len(seen["notifies"]) == 1
+
+    async with TestClient(TestServer(create_api(config, store))) as client:
+        response = await client.post(f"/v1/jobs/{item.request_id}/retry")
+        assert response.status == 202
+        payload = await response.json()
+        assert payload["status"] == "archived" and payload["retry_count"] == 0
+        assert payload["error_stage"] is None and payload["error_message"] is None
+        # Only a failed capture can be retried, so a double tap changes nothing.
+        assert (await client.post(f"/v1/jobs/{item.request_id}/retry")).status == 409
+        assert (await client.post(f"/v1/jobs/{uuid.uuid4()}/retry")).status == 404
+        assert (await client.post("/v1/jobs/not-a-uuid/retry")).status == 400
+    async with ExternalClients(replace(config, asr_url=asr_url)) as clients:
+        await Worker(config, store, clients, InboxWriter(config)).run_once()
+    saved = store.get(item.request_id)
+    assert saved.status == "completed"
+    assert (config.vault_dir / saved.note_path).is_file()
+    assert "completed" in seen["notifies"][-1]["message"].lower()
+    assert len(seen["notifies"]) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["none", "edited", "deleted"])
+async def test_retry_after_a_failed_sync_keeps_the_note_as_it_is_now(
+    services, tmp_path: Path, change: str
+):
+    server, seen = services
+    config = make_config(tmp_path, server)
+    store = JobStore(config.state_dir / "jobs.sqlite3")
+    item = make_job(config)
+    store.create_or_get(item)
+
+    class Syncer:
+        broken = True
+
+        def run(self, _message):
+            if self.broken:
+                raise RuntimeError("vault lint failed")
+
+    syncer = Syncer()
+    async with ExternalClients(config) as clients:
+        worker = Worker(config, store, clients, InboxWriter(config), syncer)
+        await worker.run_once()
+        await worker.run_once()
+        failed = store.get(item.request_id)
+        assert failed.status == "failed" and failed.error_stage == "lint_or_sync"
+        note = config.vault_dir / failed.note_path
+        expected = note.read_text()
+        if change == "edited":
+            expected += "\nA later edit.\n"
+            note.write_text(expected)
+        elif change == "deleted":
+            note.unlink()
+        syncer.broken = False
+        async with TestClient(TestServer(create_api(config, store))) as client:
+            response = await client.post(f"/v1/jobs/{item.request_id}/retry")
+            assert response.status == 202, await response.text()
+        await worker.run_once()
+    saved = store.get(item.request_id)
+    assert saved.status == "completed", saved.error_message
+    text = (config.vault_dir / saved.note_path).read_text()
+    if change == "deleted":
+        assert "Useful body" in text
+    else:
+        assert text == expected
+    assert len(list((config.vault_dir / config.inbox).glob("*.md"))) == 1
+
+
+@pytest.mark.asyncio
+async def test_retry_during_the_failure_notice_is_not_undone(services, tmp_path: Path):
+    server, _ = services
+    config = make_config(tmp_path, server)
+    config = replace(config, max_retries=1, asr_url=str(server.make_url("/down")))
+    store = JobStore(config.state_dir / "jobs.sqlite3")
+    item = make_job(config)
+    store.create_or_get(item)
+    async with ExternalClients(config) as clients:
+
+        async def notice_while_owner_retries(*_args):
+            async with TestClient(TestServer(create_api(config, store))) as client:
+                assert (
+                    await client.post(f"/v1/jobs/{item.request_id}/retry")
+                ).status == 202
+            return "late-event"
+
+        clients.notify = notice_while_owner_retries
+        await Worker(config, store, clients, InboxWriter(config)).run_once()
+    saved = store.get(item.request_id)
+    assert saved.status == "archived" and saved.notification_event_id is None
