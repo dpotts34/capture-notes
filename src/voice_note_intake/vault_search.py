@@ -138,6 +138,9 @@ def _embed(server: str, model: str, inputs: list[str]) -> list[list[float]]:
     request = urllib.request.Request(
         url, data=payload, headers={"Content-Type": "application/json"}
     )
+    if api_key := os.environ.get("VOICE_EMBEDDING_API_KEY", "").strip():
+        # Unredirected, so a redirect cannot carry the key to another host.
+        request.add_unredirected_header("Authorization", f"Bearer {api_key}")
     try:
         with urllib.request.urlopen(request, timeout=30) as response:
             data = json.load(response)

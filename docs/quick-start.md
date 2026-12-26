@@ -26,7 +26,7 @@ First [verify installation](#verify-the-installation). Builds a fresh package an
 Endpoint requirements:
 
 - ASR accepts multipart audio and returns JSON with nonempty `text`.
-- LLM accepts OpenAI-compatible chat-completions requests and returns the required note JSON.
+- LLM accepts OpenAI-compatible chat-completions requests and returns the required note JSON. It can run locally or be a [hosted service](#hosted-ai-services).
 - ntfy returns an event ID when publishing to a topic.
 
 Use audio your ASR accepts. Intake saves and forwards it unchanged.
@@ -66,6 +66,26 @@ curl --fail-with-body http://127.0.0.1:8791/health
 Phones cannot reach loopback. Set `VOICE_BIND_HOST` to a private interface address and restrict access with a firewall.
 
 **Exposure warning.** Intake has no authentication, TLS, or access control. Anyone who can reach its port can upload captures, list recent threads with their previews, read the text or transcript of any capture whose ID they have, read every proposal (including that ID and the text of the capture it came from), approve or skip proposals, and start runner plugins, which may run coding agents or other tools on your machine. Runner run tokens are sent to a report URL built from `VOICE_CAPTURE_APP_URL`; over plain HTTP they travel in clear text. Intake refuses state-changing requests that a browser sends from another web origin, so a web page you visit cannot post to it from your browser; clients that send no `Origin` header, such as curl and iPhone Shortcuts, are unaffected. That does not replace network restrictions. Use a trusted private network or overlay, put TLS in front (see the [capture app](#capture-app)), and never expose intake to the internet or untrusted networks.
+
+### Hosted AI services
+
+By default intake calls services on your own network, without a key. To use a hosted service, set its full endpoint URL and model, plus:
+
+- `VOICE_LLM_API_KEY`, `VOICE_ASR_API_KEY`: sent to that service as a bearer token. Keep them in the env file, which should be readable only by you.
+- `VOICE_LLM_REQUEST_FORMAT=openai`: standard OpenAI-style requests. The default, `llama.cpp`, adds settings for local servers that hosted services may reject. The service and model must support structured output (`response_format` with `json_schema`).
+- `VOICE_ASR_MODEL`: the speech model's name, which hosted services usually require. The service must accept multipart audio and return JSON with `text`.
+
+```sh
+VOICE_ASR_URL=https://api.example.invalid/v1/audio/transcriptions
+VOICE_ASR_MODEL=your-speech-model
+VOICE_ASR_API_KEY=your-key
+VOICE_LLM_URL=https://api.example.invalid/v1/chat/completions
+VOICE_LLM_MODEL=your-model
+VOICE_LLM_API_KEY=your-key
+VOICE_LLM_REQUEST_FORMAT=openai
+```
+
+You can mix local and hosted services. The backup model has its own `VOICE_LLM_FALLBACK_API_KEY` and `VOICE_LLM_FALLBACK_REQUEST_FORMAT`, so a local model can fall back to a hosted one; the main key is never sent to the backup. Vault search takes `VOICE_EMBEDDING_API_KEY`. A hosted service receives your recordings or the text of your captures.
 
 ## Capture app
 

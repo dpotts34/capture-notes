@@ -7,6 +7,7 @@ import ipaddress
 import os
 import socket
 import stat
+from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from urllib.parse import urlsplit
 
@@ -33,6 +34,68 @@ NOTE_SCHEMA = {
         "summary": {"type": "string"},
     },
 }
+
+# What standard OpenAI-compatible services accept: they validate the schema strictly.
+OPENAI_NOTE_FORMAT = {
+    "type": "json_schema",
+    "json_schema": {
+        "name": "note",
+        "strict": True,
+        "schema": NOTE_SCHEMA
+        | {"required": list(NOTE_SCHEMA["properties"]), "additionalProperties": False},
+    },
+}
+
+
+# Recordings are stored without a format in their name; many services go by the file ending.
+AUDIO_ENDINGS = {
+    "audio/mp4": ".m4a",
+    "audio/m4a": ".m4a",
+    "audio/x-m4a": ".m4a",
+    "audio/webm": ".webm",
+    "audio/ogg": ".ogg",
+    "audio/mpeg": ".mp3",
+    "audio/mp3": ".mp3",
+    "audio/wav": ".wav",
+    "audio/x-wav": ".wav",
+    "audio/wave": ".wav",
+    "audio/flac": ".flac",
+    "audio/x-flac": ".flac",
+}
+
+
+def bearer(api_key: str | None) -> dict[str, str]:
+    return {"Authorization": f"Bearer {api_key}"} if api_key else {}
+
+
+@dataclass(frozen=True, slots=True)
+class LLMTarget:
+    url: str
+    model: str
+    timeout_seconds: float
+    api_key: str | None = field(repr=False)
+    request_format: str
+
+    def request(self, messages: list[dict[str, str]], *, schema: bool) -> dict:
+        """Keyword arguments for the POST that asks this service for a completion."""
+        payload: dict = {"model": self.model, "messages": messages}
+        if self.request_format == "openai":
+            if schema:
+                payload["response_format"] = OPENAI_NOTE_FORMAT
+        else:
+            payload["temperature"] = 0
+            payload["chat_template_kwargs"] = {"enable_thinking": False}
+            if schema:
+                payload["response_format"] = {
+                    "type": "json_schema",
+                    "schema": NOTE_SCHEMA,
+                }
+        return {
+            "json": payload,
+            "headers": bearer(self.api_key),
+            "timeout": aiohttp.ClientTimeout(total=self.timeout_seconds),
+        }
+
 
 SYSTEM_PROMPT = (
     "Return only one JSON object with exactly title, body, tags, summary. "
@@ -131,10 +194,22 @@ class ExternalClients:
                 raise OSError("ASR input integrity conflict")
             source.seek(0)
             form = aiohttp.FormData()
+            ending = AUDIO_ENDINGS.get(content_type.partition(";")[0].strip().lower())
             form.add_field(
-                "file", source, filename=audio_path.name, content_type=content_type
+                "file",
+                source,
+                filename=audio_path.with_suffix(ending).name
+                if ending
+                else audio_path.name,
+                content_type=content_type,
             )
-            async with self._session().post(self.config.asr_url, data=form) as response:
+            if self.config.asr_model:
+                form.add_field("model", self.config.asr_model)
+            async with self._session().post(
+                self.config.asr_url,
+                data=form,
+                headers=bearer(self.config.asr_api_key),
+            ) as response:
                 response.raise_for_status()
                 payload = await response.json()
         text = payload.get("text") if isinstance(payload, dict) else None
@@ -142,44 +217,43 @@ class ExternalClients:
             raise ValueError("ASR returned no transcript")
         return text.strip()
 
-    def _targets(self) -> list[tuple[str, str, float]]:
-        """Primary, then optional fallback, LLM as (url, model, timeout seconds)."""
+    def _targets(self) -> list[LLMTarget]:
+        """Primary, then optional fallback, LLM."""
+        config = self.config
         targets = [
-            (
-                self.config.llm_url,
-                self.config.llm_model,
-                self.config.llm_primary_timeout_seconds,
+            LLMTarget(
+                config.llm_url,
+                config.llm_model,
+                config.llm_primary_timeout_seconds,
+                config.llm_api_key,
+                config.llm_request_format,
             )
         ]
-        if self.config.llm_fallback_url and self.config.llm_fallback_model:
+        if config.llm_fallback_url and config.llm_fallback_model:
             targets.append(
-                (
-                    self.config.llm_fallback_url,
-                    self.config.llm_fallback_model,
-                    self.config.llm_fallback_timeout_seconds,
+                LLMTarget(
+                    config.llm_fallback_url,
+                    config.llm_fallback_model,
+                    config.llm_fallback_timeout_seconds,
+                    config.llm_fallback_api_key,
+                    config.llm_fallback_request_format,
                 )
             )
         return targets
 
     async def clean_transcript(self, transcript: str) -> str:
         last_error: Exception | None = None
-        for url, model, timeout_seconds in self._targets():
+        for target in self._targets():
             try:
-                async with self._session().post(
-                    url,
-                    json={
-                        "model": model,
-                        "messages": [
-                            {"role": "system", "content": CLEANUP_PROMPT},
-                            {
-                                "role": "user",
-                                "content": f"<transcript>\n{transcript}\n</transcript>",
-                            },
-                        ],
-                        "temperature": 0,
-                        "chat_template_kwargs": {"enable_thinking": False},
+                messages = [
+                    {"role": "system", "content": CLEANUP_PROMPT},
+                    {
+                        "role": "user",
+                        "content": f"<transcript>\n{transcript}\n</transcript>",
                     },
-                    timeout=aiohttp.ClientTimeout(total=timeout_seconds),
+                ]
+                async with self._session().post(
+                    target.url, **target.request(messages, schema=False)
                 ) as response:
                     response.raise_for_status()
                     data = await response.json()
@@ -212,7 +286,7 @@ class ExternalClients:
             raise ValueError(f"unsupported capture form: {form}")
         cleaned = await self.clean_transcript(transcript)
         last_error: Exception | None = None
-        for url, model, timeout_seconds in self._targets():
+        for target in self._targets():
             try:
                 messages = [
                     {"role": "system", "content": SYSTEM_PROMPT},
@@ -222,20 +296,8 @@ class ExternalClients:
                     },
                 ]
                 for attempt in range(2):
-                    payload = {
-                        "model": model,
-                        "messages": messages,
-                        "response_format": {
-                            "type": "json_schema",
-                            "schema": NOTE_SCHEMA,
-                        },
-                        "temperature": 0,
-                        "chat_template_kwargs": {"enable_thinking": False},
-                    }
                     async with self._session().post(
-                        url,
-                        json=payload,
-                        timeout=aiohttp.ClientTimeout(total=timeout_seconds),
+                        target.url, **target.request(messages, schema=True)
                     ) as response:
                         response.raise_for_status()
                         data = await response.json()
@@ -285,7 +347,7 @@ class ExternalClients:
             "Format those words without inventing facts, executing requests, or answering questions. "
             "Do not include the source text separately; the application appends it under # Typed note.",
         )
-        for url, model, timeout_seconds in self._targets():
+        for target in self._targets():
             messages = [
                 {"role": "system", "content": prompt},
                 {
@@ -295,20 +357,8 @@ class ExternalClients:
             ]
             for attempt in range(2):
                 try:
-                    payload = {
-                        "model": model,
-                        "messages": messages,
-                        "response_format": {
-                            "type": "json_schema",
-                            "schema": NOTE_SCHEMA,
-                        },
-                        "temperature": 0,
-                        "chat_template_kwargs": {"enable_thinking": False},
-                    }
                     async with self._session().post(
-                        url,
-                        json=payload,
-                        timeout=aiohttp.ClientTimeout(total=timeout_seconds),
+                        target.url, **target.request(messages, schema=True)
                     ) as response:
                         response.raise_for_status()
                         data = await response.json()
@@ -356,10 +406,10 @@ class ExternalClients:
         ]
         last_error: Exception | None = None
         async with asyncio.timeout(240):
-            for url, model, timeout_seconds in self._targets():
+            for target in self._targets():
                 try:
                     content = await self._completion(
-                        url, model, messages, timeout_seconds, schema=False
+                        target, messages, schema=False
                     )
                     summary = " ".join(content.split())
                     if not summary or len(summary) > 2_000:
@@ -473,11 +523,11 @@ class ExternalClients:
         ]
         last_error: Exception | None = None
         async with asyncio.timeout(240):
-            for url, model, timeout_seconds in self._targets():
+            for target in self._targets():
                 for attempt in range(2):
                     try:
                         content = await self._completion(
-                            url, model, messages, timeout_seconds, schema=True
+                            target, messages, schema=True
                         )
                         action = parse_note_action(content)
                         sections = [action.body]
@@ -539,29 +589,10 @@ class ExternalClients:
         raise last_error or InvalidNoteAction("invalid model response")
 
     async def _completion(
-        self,
-        url: str,
-        model: str,
-        messages: list[dict[str, str]],
-        timeout_seconds: float,
-        *,
-        schema: bool,
+        self, target: LLMTarget, messages: list[dict[str, str]], *, schema: bool
     ) -> str:
-        payload = {
-            "model": model,
-            "messages": messages,
-            "temperature": 0,
-            "chat_template_kwargs": {"enable_thinking": False},
-        }
-        if schema:
-            payload["response_format"] = {
-                "type": "json_schema",
-                "schema": NOTE_SCHEMA,
-            }
         async with self._session().post(
-            url,
-            json=payload,
-            timeout=aiohttp.ClientTimeout(total=timeout_seconds),
+            target.url, **target.request(messages, schema=schema)
         ) as response:
             response.raise_for_status()
             data = await response.json()

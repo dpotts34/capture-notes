@@ -47,7 +47,7 @@ async def test_asr_sends_multipart_and_requires_text(base_config, tmp_path: Path
                 audio, "audio/mp4", hashlib.sha256(expected).hexdigest(), len(expected)
             ) == "hello world"
     assert seen == {
-        "name": "file", "filename": "audio.bin", "content_type": "audio/mp4", "body": expected,
+        "name": "file", "filename": "audio.m4a", "content_type": "audio/mp4", "body": expected,
     }
 
 
@@ -218,6 +218,80 @@ async def test_llm_falls_back_when_primary_fails(base_config):
     assert action.title == "Fallback"
     assert [request["model"] for request in requests] == ["qwen-9b", "qwen-9b"]
     assert requests[0]["chat_template_kwargs"] == {"enable_thinking": False}
+
+
+@pytest.mark.asyncio
+async def test_hosted_backup_gets_its_own_key_and_a_standard_request(base_config):
+    seen = []
+
+    async def handler(request):
+        body = await request.json()
+        seen.append((request.path, request.headers.get("Authorization"), body))
+        if request.path == "/local":
+            return web.Response(status=503)
+        content = (
+            '{"title":"T","body":"B","tags":["x"],"summary":"S"}'
+            if "response_format" in body
+            else "Cleaned."
+        )
+        return web.json_response({"choices": [{"message": {"content": content}, "finish_reason": "stop"}]})
+
+    app = web.Application()
+    app.router.add_post("/local", handler)
+    app.router.add_post("/hosted", handler)
+    async with TestServer(app) as server:
+        config = replace(
+            base_config,
+            llm_url=str(server.make_url("/local")),
+            llm_api_key="main-key",
+            llm_fallback_url=str(server.make_url("/hosted")),
+            llm_fallback_model="hosted-model",
+            llm_fallback_api_key="backup-key",
+            llm_fallback_request_format="openai",
+        )
+        async with ExternalClients(config) as clients:
+            for form in ("voice", "typed"):
+                assert (await clients.format_note("raw", form=form)).title == "T"
+            assert (await clients.format_forwarded("why", "text", [])).title == "T"
+    assert {(path, key) for path, key, _ in seen} == {
+        ("/local", "Bearer main-key"),
+        ("/hosted", "Bearer backup-key"),
+    }
+    hosted = [body for path, _, body in seen if path == "/hosted"]
+    assert all(set(body) <= {"model", "messages", "response_format"} for body in hosted)
+    schema = next(body for body in hosted if "response_format" in body)["response_format"]["json_schema"]
+    assert schema["strict"] is True
+    assert schema["schema"]["additionalProperties"] is False
+    assert set(schema["schema"]["required"]) == {"title", "body", "tags", "summary"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hosted", [True, False])
+async def test_transcription_sends_key_and_model_only_when_set(base_config, tmp_path, hosted):
+    seen = {}
+
+    async def handler(request):
+        seen["key"] = request.headers.get("Authorization")
+        seen["fields"] = set(form := await request.post())
+        seen["model"] = form.get("model")
+        seen["name"] = form["file"].filename
+        return web.json_response({"text": "hello"})
+
+    audio = tmp_path / "note.audio"
+    audio.write_bytes(b"RIFF")
+    app = web.Application()
+    app.router.add_post("/asr", handler)
+    async with TestServer(app) as server:
+        config = replace(base_config, asr_url=str(server.make_url("/asr")))
+        if hosted:
+            config = replace(config, asr_api_key="speech-key", asr_model="speech-model")
+        async with ExternalClients(config) as clients:
+            await clients.transcribe(audio, "audio/mp4; codecs=mp4a.40.2", hashlib.sha256(b"RIFF").hexdigest(), 4)
+    assert seen == (
+        {"key": "Bearer speech-key", "fields": {"file", "model"}, "model": "speech-model", "name": "note.m4a"}
+        if hosted
+        else {"key": None, "fields": {"file"}, "model": None, "name": "note.m4a"}
+    )
 
 
 def test_note_action_is_strict_and_bounded():
@@ -550,7 +624,7 @@ async def test_fetch_page_forwards_public_hosts(base_config, url: str):
 async def test_forwarded_source_link_escapes_title_and_url(base_config, monkeypatch):
     async with ExternalClients(base_config) as clients:
 
-        async def completion(url, model, messages, timeout, schema):
+        async def completion(target, messages, *, schema):
             return '{"title":"T","body":"B","tags":[],"summary":"S"}'
 
         monkeypatch.setattr(clients, "_completion", completion)

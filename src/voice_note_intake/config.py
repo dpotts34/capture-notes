@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path, PurePath
 from urllib.parse import urlsplit
 
@@ -35,6 +35,17 @@ def _env_bool(name: str, default: bool) -> bool:
     return normalized in {"true", "1", "yes"}
 
 
+def _env_optional(name: str) -> str | None:
+    return os.environ.get(name, "").strip() or None
+
+
+def _request_format(name: str) -> str:
+    value = _env_optional(name) or "llama.cpp"
+    if value not in {"llama.cpp", "openai"}:
+        raise ValueError(f"{name} must be llama.cpp or openai")
+    return value
+
+
 @dataclass(frozen=True, slots=True)
 class Config:
     state_dir: Path
@@ -59,8 +70,14 @@ class Config:
     capture_retention_days: int = 30
     threads: Path = Path("Voice Threads")
     max_text_bytes: int = 1024 * 1024
+    asr_model: str | None = None
+    asr_api_key: str | None = field(default=None, repr=False)
+    llm_api_key: str | None = field(default=None, repr=False)
+    llm_request_format: str = "llama.cpp"
+    llm_fallback_api_key: str | None = field(default=None, repr=False)
+    llm_fallback_request_format: str = "llama.cpp"
     page_fetch_url: str | None = None
-    page_fetch_api_key: str | None = None
+    page_fetch_api_key: str | None = field(default=None, repr=False)
     page_fetch_timeout_seconds: float = 30
     vault_sync: bool = False
     vault_repo_dir: Path | None = None
@@ -198,10 +215,18 @@ class Config:
             bind_host=os.environ.get("VOICE_BIND_HOST", "127.0.0.1"),
             bind_port=int(os.environ.get("VOICE_BIND_PORT", "8791")),
             asr_url=_required("VOICE_ASR_URL"),
+            asr_model=_env_optional("VOICE_ASR_MODEL"),
+            asr_api_key=_env_optional("VOICE_ASR_API_KEY"),
             llm_url=_required("VOICE_LLM_URL"),
             llm_model=_required("VOICE_LLM_MODEL"),
+            llm_api_key=_env_optional("VOICE_LLM_API_KEY"),
+            llm_request_format=_request_format("VOICE_LLM_REQUEST_FORMAT"),
             llm_fallback_url=os.environ.get("VOICE_LLM_FALLBACK_URL") or None,
             llm_fallback_model=os.environ.get("VOICE_LLM_FALLBACK_MODEL") or None,
+            llm_fallback_api_key=_env_optional("VOICE_LLM_FALLBACK_API_KEY"),
+            llm_fallback_request_format=_request_format(
+                "VOICE_LLM_FALLBACK_REQUEST_FORMAT"
+            ),
             llm_primary_timeout_seconds=float(
                 os.environ.get("VOICE_LLM_PRIMARY_TIMEOUT", "30")
             ),

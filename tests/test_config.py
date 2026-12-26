@@ -145,3 +145,23 @@ def test_config_rejects_nul_in_folder_names(monkeypatch):
     monkeypatch.setattr(os, "environ", environment)
     with pytest.raises(ValueError, match="VOICE_INBOX"):
         Config.from_env()
+
+
+def test_service_keys_load_without_appearing_in_the_config_text(monkeypatch):
+    names = ["ASR", "LLM", "LLM_FALLBACK", "PAGE_FETCH"]
+    for name in names:
+        monkeypatch.setenv(f"VOICE_{name}_API_KEY", f" secret-{name} ")
+    config = Config.from_env()
+    assert config.asr_api_key == "secret-ASR"
+    assert config.llm_api_key == "secret-LLM"
+    assert config.llm_fallback_api_key == "secret-LLM_FALLBACK"
+    assert "secret-" not in repr(config)
+
+
+@pytest.mark.parametrize(
+    "name", ["VOICE_LLM_REQUEST_FORMAT", "VOICE_LLM_FALLBACK_REQUEST_FORMAT"]
+)
+def test_config_rejects_an_unknown_request_format(monkeypatch, name: str):
+    monkeypatch.setenv(name, "other")
+    with pytest.raises(ValueError, match=name):
+        Config.from_env()
