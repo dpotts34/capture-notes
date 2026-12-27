@@ -1,4 +1,4 @@
-Local Voice Pipeline
+Capture notes
 Copyright 2026 dpotts34
 
 Original project code, documentation, checks, speech proxies and local patch
@@ -9,7 +9,8 @@ The transcript cleanup prompt is copied from OpenWhispr under the MIT License.
 Copyright (c) 2024 OpenWhispr Team
 The pinned source and full MIT notice are in THIRD_PARTY_NOTICES.md.
 
-The optional native patch supplied with the source release modifies
+The optional native patches supplied with the source release modify qwentts.cpp
+(MIT License; notice in patches/licenses/qwentts.cpp-LICENSE) and
 NVIDIA NeMo-Speech.cpp, whose pinned source carries this attribution:
 Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 

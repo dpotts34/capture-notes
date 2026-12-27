@@ -55,6 +55,8 @@ set +a
 
 Default address `127.0.0.1:8791`. `GET /health` returns `200` when state, upload storage, archive, vault/inbox, database, and worker are ready. It does not check upstream services. Startup errors name missing settings.
 
+To keep it running under systemd, see [Run it as a service](../deploy/README.md).
+
 Leave intake running. Check health in another terminal:
 
 ```sh
@@ -132,7 +134,7 @@ Intake sends pushes to whatever endpoint a subscription names, so the usual [exp
 
 An optional proposer plugin can inspect each completed capture once and suggest follow-up work. Proposals are stored in the job database, announced through ntfy (or [Web Push](#push-notifications)), and reviewed in the capture app's History (`/proposals` opens it too). With no proposer factory configured, proposal routes and notifications are off, and `VOICE_PROPOSALS_ENABLED=false` also stops automatic and manual runs.
 
-Set `VOICE_PROPOSER_FACTORY=module:callable`. The module must be importable in the service environment, and runs as trusted code with the service's permissions. Intake calls `callable(config=config)` once at startup; it must return an object with `propose(capture)`. `propose` can be a plain function (intake runs it in a worker thread) or `async def`.
+[`plugins/`](../plugins/README.md) has a ready-made proposer. To use your own, set `VOICE_PROPOSER_FACTORY=module:callable`. The module must be importable in the service environment, and runs as trusted code with the service's permissions. Intake calls `callable(config=config)` once at startup; it must return an object with `propose(capture)`. `propose` can be a plain function (intake runs it in a worker thread) or `async def`.
 
 `capture` is a `voice_note_intake.proposals.CaptureForProposal` with these fields:
 
@@ -162,7 +164,7 @@ Set `VOICE_CAPTURE_APP_URL` to the origin that notification recipients can reach
 
 ## Runner plugin
 
-A runner plugin carries out approved research notes, learning material, and project updates: it hands the proposal to an agent or another tool and tells intake when the result is in the vault. Reminders never use a runner. Intake ships no runner, only this hook; what a "runner" is (a coding agent, a script, a call to another service) is up to the plugin.
+A runner plugin carries out approved research notes, learning material, and project updates: it hands the proposal to an agent or another tool and tells intake when the result is in the vault. Reminders never use a runner. The app ships no runner, only this hook ([`plugins/`](../plugins/README.md) has two ready-made ones); what a "runner" is (a coding agent, a script, a call to another service) is up to the plugin.
 
 Set `VOICE_RUNNER_FACTORY=module:callable`. As with the proposer, the module must be importable in the service environment and runs as trusted code with the service's permissions. Intake calls `callable(config=config)` once at startup (`config` is a `voice_note_intake.config.Config`); it must return an object with `capabilities()` and `run(proposal, runner, options)`. The runner plugin is loaded only when a proposer plugin is active.
 
@@ -427,7 +429,7 @@ Worker uploads before completion notification. Sync failure keeps note/audio, re
 
 #### Custom sync factory
 
-With `VOICE_VAULT_SYNC=true`, `VOICE_VAULT_SYNC_FACTORY=module:callable` selects a Python callable instead of the built-in sync implementation. The module must be importable in the service environment. The callable receives these keyword arguments: `vault`, `state_dir`, `repo`, `remote`, `branch`, and `ssh_key`, using the configured values; it must return an object with a `run()` method. The built-in implementation also receives `inbox` and `threads`; custom factories do not, and read `VOICE_INBOX` / `VOICE_THREADS` themselves if they need the folder names. The same factory is used by the intake app and standalone sync command. Leave the variable unset to use the built-in implementation.
+With `VOICE_VAULT_SYNC=true`, `VOICE_VAULT_SYNC_FACTORY=module:callable` selects a Python callable instead of the built-in sync implementation. The module must be importable in the service environment. The callable receives these keyword arguments: `vault`, `state_dir`, `repo`, `remote`, `branch`, and `ssh_key`, using the configured values; it must return an object with a `run()` method. The built-in implementation also receives `inbox` and `threads`; custom factories do not, and read `VOICE_INBOX` / `VOICE_THREADS` themselves if they need the folder names. The same factory is used by the intake app and standalone sync command. Leave the variable unset to use the built-in implementation. [`plugins/`](../plugins/README.md#vault-publisher) has a publisher for a whole vault folder that sits beside a pull-only one.
 
 Factories and their imported modules execute as trusted Python code with the service process's permissions. Only configure code you control and trust.
 
@@ -457,6 +459,8 @@ For development, from source root. Local substitutes and temporary directories o
 ```sh
 uv run --python python3.13 pytest -q
 ```
+
+The plug-ins have [their own tests](../plugins/README.md#tests).
 
 ## Verify the installation
 

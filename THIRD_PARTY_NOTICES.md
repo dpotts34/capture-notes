@@ -1,6 +1,6 @@
 # Third-party credits and license scope
 
-Source only. Includes intake, two speech proxies, and one native patch. Upstream material keeps its licenses and notices.
+Source only. Includes intake, plug-ins, two speech proxies, and two native patches. Upstream material keeps its licenses and notices.
 
 ## OpenWhispr cleanup prompt
 
@@ -145,7 +145,7 @@ Linux/POSIX tools, curl, optional NFS/private networking, iPhone/iOS Shortcuts, 
 ### External speech runtimes and models
 
 - NVIDIA/NeMo-Speech.cpp is the identified external native ASR runtime. Its pinned ggml and llama.cpp components use MIT, with other upstream terms listed above.[43][44][52]
-- ServeurpersoCom/qwentts.cpp at `a8a7716b530e49fed537c57711247c12fbbb903c` is the external Qwen3-TTS C++/GGML port. MIT LICENSE credits `Copyright (c) 2023-2026 The omnivoice.cpp authors`. Preserve that holder. Its MIT ggml submodule is pinned to `c044c6f03892f9d5e98213b05f8afea1f8b0d3c9`. Runtime and native patches not bundled.[40][41][42]
+- ServeurpersoCom/qwentts.cpp at `a8a7716b530e49fed537c57711247c12fbbb903c` is the external Qwen3-TTS C++/GGML port. MIT LICENSE credits `Copyright (c) 2023-2026 The omnivoice.cpp authors`. Preserve that holder. Its MIT ggml submodule is pinned to `c044c6f03892f9d5e98213b05f8afea1f8b0d3c9`. Runtime not bundled. `patches/qwentts-greedy-server.patch` includes context from its source; the full MIT license is in `patches/licenses/qwentts.cpp-LICENSE`.[40][41][42]
 - Qwen team / Alibaba developed Qwen3-TTS. Model cards for `Serveurperso/Qwen3-TTS-GGUF`, `Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice` and `Qwen/Qwen3-TTS-Tokenizer-12Hz` declare Apache-2.0. These credits do not confirm a live endpoint's loaded artifact or give blanket redistribution permission for model aliases.[66][68][69]
 - NVIDIA's `nvidia/nemotron-speech-streaming-en-0.6b` model card names NVIDIA Open Model License, not NeMo-Speech.cpp's Apache-2.0 software license. Verify the actual checkpoint revision and GGUF conversion source separately.[67]
 

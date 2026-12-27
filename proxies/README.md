@@ -1,6 +1,6 @@
 # Speech proxies
 
-Optional tools, not first-install requirements. Two Python HTTP proxies and one local test. No service units, models, private records, credentials, or media.
+Optional tools, not first-install requirements. Two Python HTTP proxies, a local test and two small speech-recognition clients. No models, credentials, or media. Example systemd units are in [`deploy/systemd/speech/`](../deploy/systemd/speech/).
 
 ## Requirements
 
@@ -89,8 +89,17 @@ JSON records input checksums, tool versions, checks, and limits. No live deploym
 
 Pass proves local proxy behavior only. No speech-quality, model/GPU compatibility, native-build, installation, or security claim beyond loopback isolation. No service restart or public publication.
 
+## Try a running server
+
+```bash
+NEMOTRON_ASR_URL=http://127.0.0.1:8767 tools/run-nemotron-asr.sh recording.m4a   # --json, --health
+node tools/test-nemotron-realtime.mjs ws://127.0.0.1:8766/v1/realtime speech.wav 100
+```
+
+The first transcribes a file through the proxy. The second streams a PCM16 WAV to the native server's realtime endpoint and prints events with timings; the last argument paces the chunks, in milliseconds.
+
 ## Ownership and licenses
 
-Maintainer confirmed ownership and approved inclusion under [Apache-2.0](../LICENSE). Copyright 2026 dpotts34. See [NOTICE](../NOTICE) and [credits](../THIRD_PARTY_NOTICES.md). Private revisions, checksums, and import manifest excluded.
+Maintainer confirmed ownership and approved inclusion under [Apache-2.0](../LICENSE). Copyright 2026 dpotts34. See [NOTICE](../NOTICE) and [credits](../THIRD_PARTY_NOTICES.md). 
 
-FFmpeg, models, and inference runtimes have separate terms and are not bundled. Inclusion does not authorize deployment or public publication.
+FFmpeg, models, and inference runtimes have separate terms and are not bundled.
