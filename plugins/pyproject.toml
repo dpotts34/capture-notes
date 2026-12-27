@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "capture-notes-plugins"
+version = "0.1.0"
+description = "Proposer, runner and vault publisher plug-ins for Capture notes"
+requires-python = ">=3.13"
+license = "Apache-2.0"
+dependencies = ["voice-note-intake"]
+
+[tool.uv.sources]
+voice-note-intake = { path = ".." }
+
+[tool.setuptools.packages.find]
+include = ["local_voice_vault_sync*", "local_voice_proposer*"]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.1.1",
+    "pytest-asyncio>=1.4.0",
+]
