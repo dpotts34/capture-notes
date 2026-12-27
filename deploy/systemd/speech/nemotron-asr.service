@@ -1,0 +1,17 @@
+[Unit]
+Description=Nemotron realtime ASR (CUDA)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/nemotron-asr
+Environment=GGML_SKINNY_Q8=0
+Environment=LD_LIBRARY_PATH=%h/nemotron-asr/runtime/lib:%h/asr-gtx1060/runtime/lib:%h/nemotron-asr/build/cuda-asr/bin
+ExecStart=%h/nemotron-asr/build/cuda-asr/bin/nemo-speech --json serve --host 127.0.0.1 --port 8766 --threads 2 --no-ui --asr-model %h/nemotron-asr/models/nemotron-speech-streaming-en-0.6b.q8_0.gguf --device cuda:0 --asr.streaming.rnnt_right_context 1 --asr.endpointing.enable --asr.endpointing.stop_history_eou_ms 1500
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=15
+
+[Install]
+WantedBy=default.target

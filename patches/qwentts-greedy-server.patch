@@ -1,0 +1,81 @@
+diff --git a/src/pipeline-tts.cpp b/src/pipeline-tts.cpp
+index 211a16c..69c9c3e 100644
+--- a/src/pipeline-tts.cpp
++++ b/src/pipeline-tts.cpp
+@@ -126,7 +126,10 @@ static bool pipeline_tts_cp_graphs_ensure(PipelineTTS * pt, int N) {
+         struct ggml_init_params gp = { ggml_tensor_overhead() * 8, NULL, true };
+         s.sampler_ctx              = ggml_init(gp);
+         if (s.sampler_ctx) {
+-            sampler_inputs_build(s.sampler_ctx, &s.sampler, N, n_steps, pt->gen_defaults.subtalker_top_k);
++            // GPU-only greedy compatibility build for HIP backends whose
++            // ARGSORT kernel cannot launch for a 2048-entry codebook.
++            // -1 selects the explicit GPU ARGMAX path in sampling-graph.h.
++            sampler_inputs_build(s.sampler_ctx, &s.sampler, N, n_steps, -1);
+             s.sampler_buf = ggml_backend_alloc_ctx_tensors(s.sampler_ctx, pt->backend);
+         }
+         if (!s.sampler_ctx || !s.sampler_buf) {
+diff --git a/src/sampling-graph.h b/src/sampling-graph.h
+index af3d4fe..6e56c20 100644
+--- a/src/sampling-graph.h
++++ b/src/sampling-graph.h
+@@ -75,6 +75,17 @@ static inline struct ggml_tensor * sampler_tail_build(struct ggml_context * gctx
+     const int64_t n_vocab = logits->ne[0];
+     const int64_t N       = logits->ne[1];
+ 
++    // Isolated GPU-only greedy compatibility path. GGML HIP's bitonic
++    // ARGSORT launches one thread per padded codebook entry and fails for
++    // Qwen's 2048-entry acoustic codebooks on devices limited to 1024
++    // threads per block. ARGMAX remains entirely on the selected GPU.
++    if (sp->top_k == -1) {
++        struct ggml_tensor * ids = ggml_reshape_1d(gctx, ggml_argmax(gctx, logits), N);
++        struct ggml_tensor * dst =
++            ggml_view_1d(gctx, sp->codes, N, (size_t) (step_idx + 1) * sp->codes->nb[1]);
++        return ggml_cpy(gctx, ids, dst);
++    }
++
+     struct ggml_tensor * temp =
+         ggml_view_2d(gctx, sp->state, 1, N, sp->state->nb[1], (size_t) step_idx * sp->state->nb[2]);
+     struct ggml_tensor * u =
+diff --git a/tools/tts-server.cpp b/tools/tts-server.cpp
+index 2e0ccbd..649d679 100644
+--- a/tools/tts-server.cpp
++++ b/tools/tts-server.cpp
+@@ -266,27 +266,21 @@ int main(int argc, char ** argv) {
+             p.instruct = req.instructions.c_str();
+         }
+ 
+-        // Sampling overrides ride straight into the ABI; the subtalker
+-        // mirrors the talker knobs so the HTTP surface stays a single
+-        // coherent set. A temperature of zero selects greedy decoding
+-        // on both.
++        // This HIP deployment uses a GPU ARGMAX compatibility path because
++        // the backend ARGSORT kernel cannot launch for the 2048-entry acoustic
++        // codebook. Fail closed instead of silently accepting stochastic mode.
++        p.do_sample           = false;
++        p.subtalker_do_sample = false;
++        p.top_k               = 0;
++        p.subtalker_top_k     = 0;
++        if (!std::isnan(req.temperature) && req.temperature != 0.0f) {
++            err = "this GPU build supports temperature 0 (greedy decoding) only";
++            return (int) QT_STATUS_INVALID_PARAMS;
++        }
+         p.seed = req.seed;
+         if (req.max_new_tokens != -1) {
+             p.max_new_tokens = req.max_new_tokens;
+         }
+-        if (req.top_k != -1) {
+-            p.top_k           = req.top_k;
+-            p.subtalker_top_k = req.top_k;
+-        }
+-        if (!std::isnan(req.temperature)) {
+-            if (req.temperature == 0.0f) {
+-                p.do_sample           = false;
+-                p.subtalker_do_sample = false;
+-            } else {
+-                p.temperature           = req.temperature;
+-                p.subtalker_temperature = req.temperature;
+-            }
+-        }
+         if (!std::isnan(req.top_p)) {
+             p.top_p           = req.top_p;
+             p.subtalker_top_p = req.top_p;

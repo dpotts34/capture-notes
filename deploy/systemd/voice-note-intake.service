@@ -1,0 +1,28 @@
+[Unit]
+Description=Capture notes intake
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/.local/share/voice-note-intake
+EnvironmentFile=%h/.config/voice-note-intake/env
+ExecStart=%h/.local/venvs/voice-note-intake/bin/voice-note-intake
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+# State, archive and vault. Add the proposer's folders in a drop-in when you use the plug-ins.
+ReadWritePaths=%h/.local/state/voice-note-intake %h/.local/share/voice-note-intake %h/Documents/Obsidian
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+
+[Install]
+WantedBy=default.target

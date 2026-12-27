@@ -1,0 +1,27 @@
+[Unit]
+Description=OpenAI-compatible Qwen3-TTS tempo and sentence proxy
+After=network-online.target qwen3-tts.service
+Requires=qwen3-tts.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=QWEN_TTS_PROXY_HOST=127.0.0.1
+Environment=QWEN_TTS_PROXY_PORT=8769
+Environment=QWEN_TTS_UPSTREAM_HOST=127.0.0.1
+Environment=QWEN_TTS_UPSTREAM_PORT=8770
+Environment=QWEN_TTS_TEMPO=1.08
+Environment=QWEN_TTS_MP3_QUALITY=4
+ExecStart=/usr/bin/python3 %h/capture-notes/proxies/speech/qwen3_tts_tempo_proxy.py
+Restart=on-failure
+RestartSec=3
+TimeoutStartSec=30
+TimeoutStopSec=15
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+UMask=0077
+
+[Install]
+WantedBy=default.target

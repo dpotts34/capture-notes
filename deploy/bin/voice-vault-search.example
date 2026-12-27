@@ -1,0 +1,12 @@
+#!/bin/sh
+# Gives people and agents one voice-vault-search command with your settings.
+# Copy to ~/.local/bin/voice-vault-search, edit, and chmod +x.
+VENV="$HOME/.local/venvs/voice-note-intake"
+
+export VOICE_VAULTS="{\"agent\":\"$HOME/notes/agent\",\"personal\":\"$HOME/notes/personal\"}"
+export VOICE_SEARCH_INDEX_DIR="$HOME/.local/share/voice-vault-search"
+export VOICE_EMBEDDING_SERVER="http://127.0.0.1:8080"
+export VOICE_EMBEDDING_MODEL="your-embedding-model"
+export VOICE_SEARCH_EXCLUDED_FOLDERS="templates,Threads"
+
+exec "$VENV/bin/voice-vault-search" "$@"

@@ -1,0 +1,16 @@
+# Copy to ~/.config/systemd/user/voice-note-intake.service.d/10-plugins.conf and edit.
+# Your real paths and addresses belong in that copy or in the env file, not in this repository.
+[Service]
+# The proposer's session runs voice-vault-search, so its folder must be on PATH.
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=VOICE_VAULT_SYNC_FACTORY=local_voice_vault_sync:create_vault_sync
+Environment=VOICE_VAULT_PULL_ONLY_DIR=personal
+Environment=VOICE_PROPOSALS_ENABLED=true
+Environment=VOICE_PROPOSER_FACTORY=local_voice_proposer:create_proposer
+Environment=VOICE_RUNNER_FACTORY=local_voice_proposer:create_runner
+Environment=VOICE_PROPOSER_WORKDIR=%h/captures-agent
+Environment=VOICE_PROPOSER_OMP_PATH=%h/.local/bin/omp
+Environment=VOICE_RUNNER_TERN_PATH=%h/.local/bin/tern
+# The leading empty value replaces the base unit's list.
+ReadWritePaths=
+ReadWritePaths=%h/.local/state/voice-note-intake %h/.local/share/voice-note-intake %h/notes %h/captures-agent %h/.omp %h/.local/share/voice-vault-search

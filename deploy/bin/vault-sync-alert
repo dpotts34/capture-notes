@@ -1,0 +1,111 @@
+#!/usr/bin/python3 -I
+"""Notify ntfy when vault publication fails, once per failure streak.
+
+`failed`    — run by voice-note-vault-sync-alert.service (OnFailure=). Sends an alert on the
+              first failure, then a reminder at most every REMIND_SECONDS while it keeps failing.
+`succeeded` — run by ExecStartPost= after every successful sync. Sends one recovery notice if an
+              alert was sent, then clears the streak. Does nothing otherwise.
+
+The sync timer fires every 30 s, so without the streak state a broken vault would page every run.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import time
+import urllib.request
+from pathlib import Path
+
+REMIND_SECONDS = 6 * 3600
+DETAIL_LIMIT = 600
+SYNC_UNIT = "voice-note-vault-sync.service"
+SYNC_IDENTIFIER = "voice-note-vault-sync"
+
+
+def state_path() -> Path:
+    return Path(os.environ["VOICE_STATE_DIR"]).expanduser() / "vault-sync-alert.json"
+
+
+def publish(title: str, message: str, priority: str, tags: str) -> None:
+    request = urllib.request.Request(
+        os.environ["VOICE_NTFY_URL"],
+        data=message.encode("utf-8"),
+        headers={"Title": title, "Priority": priority, "Tags": tags},
+        method="POST",
+    )
+    with urllib.request.urlopen(request, timeout=15) as response:
+        response.read()
+
+
+def failure_detail() -> str:
+    """Messages the failed sync run logged, selected by systemd's monitored invocation ID."""
+    invocation = os.environ.get("MONITOR_INVOCATION_ID")
+    if not invocation:
+        return "No failure detail: MONITOR_INVOCATION_ID is not set (not started by OnFailure=)."
+    result = subprocess.run(
+        # The service's own lines carry the run ID in _SYSTEMD_INVOCATION_ID; USER_INVOCATION_ID is
+        # only on the user manager's lifecycle messages (Starting/Failed).
+        ["journalctl", "--user", f"_SYSTEMD_INVOCATION_ID={invocation}",
+         "-t", SYNC_IDENTIFIER, "-o", "cat", "--no-pager"],
+        capture_output=True, text=True, timeout=15,
+    )
+    lines = [line for line in result.stdout.splitlines() if line.strip()]
+    return "\n".join(lines) if lines else f"{SYNC_UNIT} failed without logging a reason."
+
+
+def load_state(path: Path) -> dict | None:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+
+
+def save_state(path: Path, state: dict) -> None:
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(state), encoding="utf-8")
+    os.replace(temporary, path)
+
+
+def on_failed(detail: str, now: float) -> str:
+    path = state_path()
+    state = load_state(path)
+    if state is not None and now - state["last_sent"] < REMIND_SECONDS:
+        return "suppressed"
+    first = state["first_failed"] if state else now
+    hours = (now - first) / 3600
+    title = "Vault publication refused" if state is None else f"Vault publication still refused ({hours:.0f} h)"
+    message = detail[:DETAIL_LIMIT] + "\n\nNew voice notes are written locally but not pushed to GitHub."
+    publish(title, message, "high", "warning")
+    save_state(path, {"first_failed": first, "last_sent": now})
+    return "sent"
+
+
+def on_succeeded(now: float) -> str:
+    path = state_path()
+    state = load_state(path)
+    if state is None:
+        return "idle"
+    minutes = (now - state["first_failed"]) / 60
+    publish("Vault publication recovered", f"Sync is publishing again after {minutes:.0f} min.", "default", "white_check_mark")
+    path.unlink()
+    return "sent"
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("event", choices=["failed", "succeeded"])
+    parser.add_argument("--detail", help="failure text to send instead of reading the journal")
+    args = parser.parse_args()
+    now = time.time()
+    if args.event == "failed":
+        outcome = on_failed(args.detail or failure_detail(), now)
+    else:
+        outcome = on_succeeded(now)
+    print(f"vault-sync-alert {args.event}: {outcome}", file=sys.stderr)
+
+
+if __name__ == "__main__":
+    main()

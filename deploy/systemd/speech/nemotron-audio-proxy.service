@@ -1,0 +1,25 @@
+[Unit]
+Description=Unified audio-file gateway for Nemotron ASR
+Documentation=https://github.com/OpenWhispr/openwhispr
+Wants=network-online.target nemotron-asr.service
+After=network-online.target nemotron-asr.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 %h/capture-notes/proxies/speech/nemotron-audio-proxy.py --host 127.0.0.1 --port 8767 --upstream http://127.0.0.1:8766/v1/audio/transcriptions --ffmpeg %h/.local/bin/ffmpeg
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=10
+
+# Resource and security limits compatible with an unprivileged user service.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+UMask=0077
+MemoryMax=512M
+TasksMax=64
+LimitNOFILE=128
+
+[Install]
+WantedBy=default.target

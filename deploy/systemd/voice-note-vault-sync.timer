@@ -1,0 +1,10 @@
+[Unit]
+Description=Publish the notes vault after local edits
+
+[Timer]
+OnBootSec=30s
+OnUnitActiveSec=30s
+Unit=voice-note-vault-sync.service
+
+[Install]
+WantedBy=timers.target

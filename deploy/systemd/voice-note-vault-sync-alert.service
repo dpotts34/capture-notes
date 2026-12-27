@@ -1,0 +1,13 @@
+[Unit]
+Description=Notify ntfy that vault publication failed
+
+[Service]
+Type=oneshot
+EnvironmentFile=%h/.config/voice-note-intake/env
+ExecStart=%h/.local/share/voice-note-intake/bin/vault-sync-alert failed
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=%h/.local/state/voice-note-intake

@@ -1,0 +1,22 @@
+[Unit]
+Description=Publish the notes vault
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/.local/share/voice-note-intake
+EnvironmentFile=%h/.config/voice-note-intake/env
+ExecStart=%h/.local/venvs/voice-note-intake/bin/voice-note-vault-sync
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=%h/.local/state/voice-note-intake %h/Documents/Obsidian
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes

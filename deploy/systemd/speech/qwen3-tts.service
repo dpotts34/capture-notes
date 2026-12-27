@@ -1,0 +1,23 @@
+[Unit]
+Description=Qwen3-TTS 0.6B Q8 CUDA server (CUDA)
+After=network-online.target nemotron-asr.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=LD_LIBRARY_PATH=%h/tts-bench/qwentts.cpp/build-cuda-sm61:%h/asr-gtx1060/runtime/lib:%h/nemotron-asr/runtime/lib
+Environment=GGML_BACKEND=CUDA0
+Environment=GGML_CUDA_DISABLE_GRAPHS=1
+ExecStart=%h/tts-bench/qwentts.cpp/build-cuda-sm61/tts-server --model %h/tts-bench/qwen3-tts-models/qwen-talker-0.6b-customvoice-Q8_0.gguf --codec %h/tts-bench/qwen3-tts-models/qwen-tokenizer-12hz-Q8_0.gguf --alias qwen3-tts-0.6b-customvoice-q8-gtx --host 127.0.0.1 --port 8770 --lang English --max-batch 1 --codec-chunk-dur 0.24 --clamp-fp16
+Restart=on-failure
+RestartSec=3
+TimeoutStartSec=180
+TimeoutStopSec=30
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+UMask=0077
+
+[Install]
+WantedBy=default.target
