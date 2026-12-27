@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -365,6 +366,74 @@ def test_concurrent_searches_keep_index_consistent(tmp_path):
         assert second.returncode == 0, second_err
         assert json.loads(first_out)[0]["path"] == "one.md"
         assert json.loads(second_out)[0]["path"] == "one.md"
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_exact_words_are_found_when_meaning_does_not_match(tmp_path):
+    vault = tmp_path / "vault"
+    (vault / "work").mkdir(parents=True)
+    # The test embedding knows only "orchid" and "volcano", so ctx_parent and
+    # the other words below carry no meaning signal at all.
+    for number in range(5):
+        (vault / f"orchid-{number}.md").write_text("Orchid. Parent of a ctx.")
+    (vault / "settings.md").write_text("Set ctx_parent before starting.")
+    (vault / "work" / "other.md").write_text("Orchid parents are listed here.")
+    server = start_server()
+    index = tmp_path / "index"
+    vaults = {"one": vault}
+
+    def paths(*args):
+        result = run_configured(vaults, index, server, "search", "--json", *args)
+        assert result.returncode == 0, result.stderr
+        return [row["path"] for row in json.loads(result.stdout)]
+
+    try:
+        assert paths("ctx_parent")[0] == "settings.md"
+        assert paths("CTX_PARENT")[0] == "settings.md"
+        assert paths("where is ctx_parent used?")[0] == "settings.md"
+        assert paths("ctx_parent", "--kind", "work") == ["work/other.md"]
+        for odd in ('"', "ctx_parent AND (", "*", "_", "-ctx_parent", 'a "b', "  "):
+            assert len(paths("--", odd)) == 7
+
+        # Edits and deletions leave no stale words behind.
+        (vault / "settings.md").write_text("Nothing here now.")
+        (vault / "moved.md").write_text("Set ctx_parent before starting.")
+        assert paths("ctx_parent")[0] == "moved.md"
+        (vault / "moved.md").unlink()
+        assert "moved.md" not in paths("ctx_parent")
+        with sqlite3.connect(index / "index.sqlite3") as db:
+            db.execute(
+                "INSERT INTO passage_words(passage_words, rank) VALUES ('integrity-check', 1)"
+            )
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_index_from_an_earlier_release_gains_keywords_without_embedding(tmp_path):
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    (vault / "flower.md").write_text("An orchid.")
+    (vault / "settings.md").write_text("Set ctx_parent before starting.")
+    server = start_server()
+    index = tmp_path / "index"
+    vaults = {"one": vault}
+    try:
+        assert run_configured(vaults, index, server, "index").returncode == 0
+        with sqlite3.connect(index / "index.sqlite3") as db:
+            db.execute("DROP TRIGGER passage_words_insert")
+            db.execute("DROP TRIGGER passage_words_delete")
+            db.execute("DROP TABLE passage_words")
+        sent = len(server.inputs)
+        result = run_configured(vaults, index, server, "search", "ctx_parent", "--json")
+        assert result.returncode == 0, result.stderr
+        assert json.loads(result.stdout)[0]["path"] == "settings.md"
+        assert len(server.inputs) == sent + 1  # only the query
+        assert run_configured(vaults, index, server, "index", "--full").returncode == 0
+        result = run_configured(vaults, index, server, "search", "ctx_parent", "--json")
+        assert json.loads(result.stdout)[0]["path"] == "settings.md"
     finally:
         server.shutdown()
         server.server_close()

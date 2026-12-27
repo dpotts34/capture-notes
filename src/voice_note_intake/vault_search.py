@@ -17,6 +17,10 @@ from pathlib import Path
 CHUNK_CHARS = 3000
 FORMAT_VERSION = 2
 DELTA_COMMIT_CHUNKS = 64
+# Added to cosine similarity in proportion to a passage's keyword (BM25) score,
+# relative to the best keyword match for the query. Large enough for an exact
+# name to win, small enough that common words do not outrank meaning.
+KEYWORD_WEIGHT = 0.3
 DEFAULT_QUERY_PREFIX = "task: search result | query: "
 DEFAULT_DOCUMENT_PREFIX = "title: {title} | text: "
 Config = tuple[
@@ -173,6 +177,53 @@ def _connect(index_dir: Path) -> sqlite3.Connection:
     return db
 
 
+def _ensure_keyword_index(db: sqlite3.Connection) -> None:
+    """Create the full-text index over stored passages, filling it from them.
+
+    Triggers keep it current, including for writes by releases that predate it.
+    """
+    if db.execute(
+        "SELECT 1 FROM sqlite_master WHERE name = 'passage_words'"
+    ).fetchone():
+        return
+    db.execute("BEGIN IMMEDIATE")
+    db.execute(
+        "CREATE VIRTUAL TABLE passage_words USING fts5(passage, content='chunks', tokenize='porter unicode61')"
+    )
+    db.execute("""
+        CREATE TRIGGER passage_words_insert AFTER INSERT ON chunks BEGIN
+            INSERT INTO passage_words(rowid, passage) VALUES (new.rowid, new.passage);
+        END
+    """)
+    db.execute("""
+        CREATE TRIGGER passage_words_delete AFTER DELETE ON chunks BEGIN
+            INSERT INTO passage_words(passage_words, rowid, passage) VALUES ('delete', old.rowid, old.passage);
+        END
+    """)
+    db.execute("INSERT INTO passage_words(passage_words) VALUES ('rebuild')")
+    db.commit()
+
+
+def _keyword_scores(db: sqlite3.Connection, query: str) -> dict[int, float]:
+    """BM25 score (higher is better) by chunk rowid, for passages sharing a word."""
+    # Quoting makes each term a phrase, so `ctx_parent` matches as a unit and
+    # nothing the user types is read as full-text query syntax.
+    terms = [
+        '"' + term.replace('"', '""') + '"'
+        for term in query.split()
+        if any(character.isalnum() for character in term)
+    ]
+    if not terms:
+        return {}
+    return {
+        rowid: -rank
+        for rowid, rank in db.execute(
+            "SELECT rowid, bm25(passage_words) FROM passage_words WHERE passage_words MATCH ?",
+            (" OR ".join(terms),),
+        )
+    }
+
+
 def _sync(config: Config, full: bool = False) -> None:
     vaults, index_dir, server, model, _, document_prefix, excluded, excluded_paths = (
         config
@@ -187,6 +238,8 @@ def _sync(config: Config, full: bool = False) -> None:
             # Indexes written before notes had a note_id use an older schema;
             # `index --full` replaces it. Kept so existing indexes keep working.
             legacy_schema = "note_id" not in columns
+            if not legacy_schema:
+                _ensure_keyword_index(db)
             if full:
                 metadata = {}
             if metadata and (
@@ -337,6 +390,7 @@ def _sync(config: Config, full: bool = False) -> None:
                     (str(dimension),),
                 )
             db.commit()
+            _ensure_keyword_index(db)
         except Exception:
             db.rollback()
             raise
@@ -385,7 +439,7 @@ def search(
             len(query_vector)
         ):
             raise RuntimeError("embedding dimensions changed; run index --full")
-        sql = "SELECT n.path, n.vault, n.kind, c.passage, c.vector FROM notes n JOIN chunks c USING(note_id)"
+        sql = "SELECT n.path, n.vault, n.kind, c.passage, c.vector, c.rowid FROM notes n JOIN chunks c USING(note_id)"
         filters = []
         values = []
         if kind is not None:
@@ -398,7 +452,12 @@ def search(
             sql += " WHERE " + " AND ".join(filters)
         grouped: dict[tuple[str, str], dict] = {}
         query_norm = sum(a * a for a in query_vector) ** 0.5
-        for path, vault, note_kind, passage, blob in db.execute(sql, values):
+        # One read snapshot, so rowids in the scores and the rows agree.
+        db.execute("BEGIN")
+        keyword_scores = _keyword_scores(db, query)
+        rows = db.execute(sql, values).fetchall()
+        best_keyword = max((keyword_scores.get(row[5], 0.0) for row in rows), default=0)
+        for path, vault, note_kind, passage, blob, rowid in rows:
             vector = array.array("f")
             vector.frombytes(blob)
             dot = sum(a * b for a, b in zip(query_vector, vector))
@@ -406,6 +465,8 @@ def search(
             score = (
                 dot / (query_norm * vector_norm) if query_norm and vector_norm else 0.0
             )
+            if best_keyword > 0:
+                score += KEYWORD_WEIGHT * keyword_scores.get(rowid, 0.0) / best_keyword
             key = (vault, path)
             item = grouped.setdefault(
                 key,
