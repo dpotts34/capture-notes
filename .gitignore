@@ -9,3 +9,18 @@ __pycache__/
 state/
 archive/
 private-evidence/
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+
+# Private to one machine: real settings, notes for agents, privacy patterns.
+local/
+*.webm
+*.mp3
+*.gguf
+*.safetensors
+*.onnx
+*.log
+!*.env.example

@@ -1,0 +1,3 @@
+#!/bin/sh
+# Enabled by tools/check-privacy --install. git passes the remote name and the pushed refs.
+exec "$(git rev-parse --show-toplevel)/tools/check-privacy" --pre-push --remote "$1"

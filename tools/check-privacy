@@ -1,0 +1,149 @@
+#!/usr/bin/python3 -I
+"""Refuse to publish private details. Everything pushed to this repository is public.
+
+  tools/check-privacy                check commits not yet on the remote, plus the working tree
+  tools/check-privacy --install      run the check before every push from this clone
+  tools/check-privacy --pre-push     what the hook runs (reads the pushed refs from stdin)
+
+Each unpublished commit is checked on its own, because a detail added in one commit and
+removed in the next is still public: its author and committer address, its message, and every
+path and line it adds. PATTERNS holds shapes that are private for anyone. Names that are only
+private to you (user names, hosts, vault folders) go in local/privacy-patterns.txt, which git
+ignores: one regular expression per line, # for comments.
+"""
+from __future__ import annotations
+
+import argparse
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+PATTERNS = {
+    "LAN address": r"\b192\.168\.\d{1,3}\.\d{1,3}\b|\b10\.\d{1,3}\.\d{1,3}\.\d{1,3}\b|\b172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}\b",
+    "Tailscale address": r"\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}\b|\b[\w-]+\.ts\.net\b",
+    "home path": r"/(?:home|Users)/[A-Za-z0-9_.-]+",
+    "private key": r"BEGIN [A-Z ]*PRIVATE KEY",
+    "API token": r"\bgh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|\bsk-[A-Za-z0-9_-]{20,}|\bhf_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|\btskey-[\w-]{10,}",
+}
+# A line containing this marker is exempt. Use it only for deliberate fixtures.
+ALLOW_MARKER = "privacy: allow"
+NOREPLY = re.compile(r"^(\d+\+)?[A-Za-z0-9-]+@users\.noreply\.github\.com$|^noreply@github\.com$")
+ZERO = re.compile(r"^0+$")
+
+
+def git(*args: str) -> str:
+    return subprocess.run(
+        ["git", *args], check=True, capture_output=True, text=True, errors="replace"
+    ).stdout
+
+
+def load_patterns(root: Path) -> list[tuple[str, re.Pattern[str]]]:
+    patterns = [(name, re.compile(text)) for name, text in PATTERNS.items()]
+    path = root / "local" / "privacy-patterns.txt"
+    if not path.is_file():
+        print(f"Note: no {path.relative_to(root)}; checking general patterns only.", file=sys.stderr)
+        return patterns
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if line.strip() and not line.startswith("#"):
+            patterns.append(("personal detail", re.compile(line.strip())))
+    return patterns
+
+
+def scan(patterns: list, text: str) -> str | None:
+    if ALLOW_MARKER in text:
+        return None
+    return next((name for name, pattern in patterns if pattern.search(text)), None)
+
+
+def scan_diff(patterns: list, where: str, diff: str) -> list[str]:
+    problems, path, body = [], "?", False
+    for line in diff.splitlines():
+        if line.startswith("diff --git "):
+            body = False
+            name = scan(patterns, line)
+            if name:
+                problems.append(f"{where}: file path contains a {name}: {line[11:]}")
+        elif line.startswith("@@"):
+            body = True
+        elif not body and line.startswith("+++ "):
+            path = line[6:]
+        elif body and line.startswith("+") and (name := scan(patterns, line[1:])):
+            problems.append(f"{where}: {path}: {name}: {line[1:].strip()[:100]}")
+    return problems
+
+
+def check_commit(patterns: list, commit: str) -> list[str]:
+    author, committer, message = git(
+        "show", "-s", "--format=%ae%x00%ce%x00%B", commit
+    ).split("\0", 2)
+    where, problems = commit[:10], []
+    for kind, email in (("author", author), ("committer", committer)):
+        if not NOREPLY.match(email):
+            problems.append(f"{where}: {kind} is not a GitHub noreply address: {email}")
+    for line in message.splitlines():
+        if name := scan(patterns, line):
+            problems.append(f"{where}: commit message contains a {name}: {line[:100]}")
+    # -m: a merge can add lines that neither parent had. --text: do not skip binary files.
+    diff = git("show", "--format=", "--no-color", "--unified=0", "--no-ext-diff",
+               "--no-textconv", "--no-renames", "--text", "-m", commit)
+    return problems + scan_diff(patterns, where, diff)
+
+
+def unpublished(remote: str, *tips: str) -> list[str]:
+    return git("rev-list", "--reverse", *tips, "--not", f"--remotes={remote}").split()
+
+
+def pushed_tips() -> list[str]:
+    """Commits and annotated tags named on the hook's stdin; deletions publish nothing."""
+    tips = [line.split()[1] for line in sys.stdin if line.strip()]
+    return [tip for tip in tips if not ZERO.match(tip)]
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--install", action="store_true", help="enable the pre-push hook in this clone")
+    mode.add_argument("--pre-push", action="store_true", help="check the refs git passes on stdin")
+    parser.add_argument("--remote", default="origin")
+    args = parser.parse_args()
+    root = Path(git("rev-parse", "--show-toplevel").strip())
+    os.chdir(root)
+    if args.install:
+        git("config", "core.hooksPath", ".githooks")
+        print("Every push from this clone now runs tools/check-privacy first.")
+        return 0
+
+    patterns = load_patterns(root)
+    problems: list[str] = []
+    tips = pushed_tips() if args.pre_push else ["HEAD"]
+    commits = unpublished(args.remote, *tips) if tips else []
+    for commit in commits:
+        problems += check_commit(patterns, commit)
+    for tip in tips:
+        if git("cat-file", "-t", tip).strip() == "tag":
+            problems += [f"tag {tip[:10]}: contains a {name}" for line in
+                         git("cat-file", "tag", tip).splitlines()
+                         if not line.startswith("tagger ") and (name := scan(patterns, line))]
+    if not args.pre_push:
+        for path in git("ls-files", "-z", "--cached", "--others", "--exclude-standard").split("\0"):
+            if not path or not Path(path).is_file():
+                continue
+            if name := scan(patterns, path):
+                problems.append(f"working tree: file path contains a {name}: {path}")
+            for number, line in enumerate(
+                Path(path).read_text(encoding="utf-8", errors="replace").splitlines(), 1
+            ):
+                if name := scan(patterns, line):
+                    problems.append(f"{path}:{number}: {name}: {line.strip()[:100]}")
+    if problems:
+        print(f"Privacy check failed: {len(problems)} finding(s)", file=sys.stderr)
+        print("\n".join(f"  {problem}" for problem in problems), file=sys.stderr)
+        return 1
+    print(f"Privacy check passed ({len(commits)} unpublished commit(s)).")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

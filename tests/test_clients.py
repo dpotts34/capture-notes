@@ -563,9 +563,9 @@ async def test_ntfy_requires_exact_cached_title_and_message(base_config, field, 
         "http://2130706433/",
         "http://0x7f.0.0.1/",
         "http://0.0.0.0/",
-        "http://10.1.2.3/",  # publish-app: allow (internal-address refusal fixture)
-        "http://172.16.0.9/",  # publish-app: allow (internal-address refusal fixture)
-        "http://192.168.1.10/",  # publish-app: allow (internal-address refusal fixture)
+        "http://10.1.2.3/",  # privacy: allow (internal-address refusal fixture)
+        "http://172.16.0.9/",  # privacy: allow (internal-address refusal fixture)
+        "http://192.168.1.10/",  # privacy: allow (internal-address refusal fixture)
         "http://169.254.169.254/latest/meta-data/",
         "http://[::1]/",
         "http://[::]/",
