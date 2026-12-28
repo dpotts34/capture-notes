@@ -1,0 +1,15 @@
+flowchart LR
+  subgraph Note ["Write the note"]
+    direction TB
+    P["Phone<br/>voice, text or link"] --> I["Intake<br/>saves the original"]
+    I --> W["Speech recognition<br/>and language model"]
+    W --> V[("Markdown vault<br/>published to Git")]
+  end
+  subgraph Work ["Act on it"]
+    direction TB
+    A["Proposer agent<br/>suggests a next step"] --> D{"You decide"}
+    D -->|revise| A
+    D -->|approve| R["Runner agent<br/>does the work"]
+  end
+  Note --> Work
+  Work -->|result note| Note

@@ -6,23 +6,10 @@ I built this for myself and run it at home. The whole project is here: the captu
 
 ## How it works
 
-```mermaid
-flowchart LR
-  subgraph Note ["Write the note"]
-    direction TB
-    P["Phone<br/>voice, text or link"] --> I["Intake<br/>saves the original"]
-    I --> W["Speech recognition<br/>and language model"]
-    W --> V[("Markdown vault<br/>published to Git")]
-  end
-  subgraph Work ["Act on it"]
-    direction TB
-    A["Proposer agent<br/>suggests a next step"] <-->|propose or revise| D{"You decide"}
-    D -->|approve| R["Runner agent<br/>adds a result note"]
-  end
-  Note --> Work
-  style Note fill:none,stroke:#9370db
-  style Work fill:none,stroke:#9370db
-```
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/diagrams/how-it-works.dark.svg">
+  <img alt="A capture goes from the phone to intake, through speech recognition and a language model, into the Markdown vault. A proposer agent then suggests a next step. You revise or approve it, a runner agent does the work, and the result note goes back into the vault." src="docs/diagrams/how-it-works.svg">
+</picture>
 
 - **Built not to lose a thought.** The phone keeps a capture until intake confirms it. Intake saves the original first, then works through a durable job queue that survives restarts and outages.
 - **You stay in charge.** Agents only propose. You approve, skip, or say what should change, by typing or by voice.

@@ -32,6 +32,10 @@ If `local/AGENTS.md` exists, read it too. It describes the machine this checkout
 |Plug-ins, `deploy/bin/`|the commands under Tests in `plugins/README.md`|
 |Proxies|the local test in `proxies/README.md`|
 
+## Diagrams
+
+Use images, not `mermaid` blocks: the GitHub mobile app shows those as code. Edit the Mermaid source in `docs/diagrams/*.mmd`, then run the command at the top of `docs/diagrams/render.mjs` and commit the SVGs.
+
 ## Agent skills
 
 - Issue tracker: `docs/agents/issue-tracker.md`

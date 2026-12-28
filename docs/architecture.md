@@ -14,16 +14,10 @@ One Python service, one small web app, a Markdown vault, and plug-ins for the ag
 
 ## Parts
 
-```mermaid
-flowchart TB
-  App["Capture app"] --> API["Intake<br/>HTTP API"]
-  API --> Q[("SQLite<br/>jobs and proposals")]
-  Q --> W["Worker"]
-  Q <--> PS["Proposal service"]
-  W --> AI["Speech recognition<br/>and language model"]
-  AI --> Vault[("Vault, then<br/>vault sync hook")]
-  PS --> Hooks["Proposer and<br/>runner hooks"]
-```
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="diagrams/parts.dark.svg">
+  <img alt="The capture app talks to the intake HTTP API, which stores jobs and proposals in SQLite. A worker sends jobs through speech recognition and a language model into the vault, then calls the vault sync hook. A proposal service calls the proposer and runner hooks." src="diagrams/parts.svg">
+</picture>
 
 | Hook | Setting | Here |
 | --- | --- | --- |

@@ -1,0 +1,8 @@
+flowchart TB
+  App["Capture app"] --> API["Intake<br/>HTTP API"]
+  API --> Q[("SQLite<br/>jobs and proposals")]
+  Q --> W["Worker"]
+  Q <--> PS["Proposal service"]
+  W --> AI["Speech recognition<br/>and language model"]
+  AI --> Vault[("Vault, then<br/>vault sync hook")]
+  PS --> Hooks["Proposer and<br/>runner hooks"]
