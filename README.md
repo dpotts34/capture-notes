@@ -4,7 +4,7 @@ A self-hosted pipeline that turns passing thoughts into finished work. Speak, ty
 
 I built this for myself and run it at home. The whole project is here: the capture app, the intake service, the agents, the vault publishing and the service files. The parts that are only useful with my tools are optional plug-ins, so the app works without them.
 
-FILM-URL
+https://github.com/user-attachments/assets/6c037807-7fd8-48d1-983e-128266d35f28
 
 ## How it works
 
