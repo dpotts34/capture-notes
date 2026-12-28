@@ -4,7 +4,7 @@ A self-hosted pipeline that turns passing thoughts into finished work. Speak, ty
 
 I built this for myself and run it at home. The whole project is here: the capture app, the intake service, the agents, the vault publishing and the service files. The parts that are only useful with my tools are optional plug-ins, so the app works without them.
 
-[![Watch the film: what the app does, 62 seconds](docs/images/film-app.jpg)](https://dpotts34.github.io/capture-notes/#app)
+FILM-URL
 
 ## How it works
 
@@ -30,12 +30,6 @@ I built this for myself and run it at home. The whole project is here: the captu
 | `proxies/` | HTTP proxies that put Nemotron speech recognition and Qwen3 speech behind OpenAI-style APIs |
 | `patches/` | Small source patches for the native speech engines |
 | `tests/`, `plugins/tests/` | Unit, HTTP and browser tests; no GPU or real AI service needed |
-
-## My setup
-
-How the pieces fit together at home, with the tools I use: Tailscale, Nemotron, Qwen, Obsidian, GitHub and omp.
-
-[![Watch the film: my own setup, 69 seconds](docs/images/film-setup.jpg)](https://dpotts34.github.io/capture-notes/#setup)
 
 ## Get started
 
