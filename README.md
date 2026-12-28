@@ -16,8 +16,7 @@ flowchart LR
   end
   subgraph Work ["Act on it"]
     direction TB
-    A["Proposer agent<br/>suggests a next step"] --> D{"You decide"}
-    D -->|revise| A
+    A["Proposer agent<br/>suggests a next step"] <-->|propose or revise| D{"You decide"}
     D -->|approve| R["Runner agent<br/>adds a result note"]
   end
   Note --> Work
