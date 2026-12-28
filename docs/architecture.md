@@ -16,19 +16,13 @@ One Python service, one small web app, a Markdown vault, and plug-ins for the ag
 
 ```mermaid
 flowchart TB
-  subgraph Service [Intake service]
-    API[HTTP API] --> Q[(SQLite jobs)]
-    Q --> W[Worker]
-    PS[Proposal service] --> Q
-  end
-  App[Capture app] --> API
-  W --> ASR[Speech recognition]
-  W --> LLM[Language model]
-  W --> Vault[(Vault)]
-  W --> Sync[Vault sync hook]
-  W --> PS
-  PS --> Prop[Proposer hook]
-  PS --> Run[Runner hook]
+  App["Capture app"] --> API["Intake<br/>HTTP API"]
+  API --> Q[("SQLite<br/>jobs and proposals")]
+  Q --> W["Worker"]
+  Q <--> PS["Proposal service"]
+  W --> AI["Speech recognition<br/>and language model"]
+  AI --> Vault[("Vault, then<br/>vault sync hook")]
+  PS --> Hooks["Proposer and<br/>runner hooks"]
 ```
 
 | Hook | Setting | Here |
