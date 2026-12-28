@@ -5,8 +5,8 @@ import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { render } from "pele";
 
 const themes = {
-  "": { bg: "#ffffff", fg: "#1f2328", muted: "#59636e", line: "#1f2328", surface: "#ececff", "surface-alt": "#f6f8fa", border: "#9370db" },
-  ".dark": { bg: "#0d1117", fg: "#f0f6fc", muted: "#9198a1", line: "#c9d1d9", surface: "#2a2545", "surface-alt": "#151b23", border: "#8f74d6" },
+  "": { bg: "#ffffff", fg: "#1f2328", muted: "#59636e", line: "#1f2328", surface: "#dcefe2", "surface-alt": "#f6f8fa", border: "#1f6b3f" },
+  ".dark": { bg: "#0d1117", fg: "#f0f6fc", muted: "#9198a1", line: "#c9d1d9", surface: "#143d26", "surface-alt": "#151b23", border: "#3f8f5f" },
 };
 
 // Image viewers differ in CSS support, so replace every variable with its value.
