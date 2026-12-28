@@ -1,0 +1,33 @@
+# Publishes docs/demo with the films from the demo-videos release, so the repository holds no video.
+# After replacing a film in the release, run this by hand: gh workflow run demo-page.yml
+name: Demo page
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [docs/demo/**, docs/images/film-*, .github/workflows/demo-page.yml]
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+concurrency:
+  group: pages
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          mkdir site
+          cp docs/demo/index.html docs/images/film-*.jpg site/
+          gh release download demo-videos --pattern '*.mp4' --dir site
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+      - id: deploy
+        uses: actions/deploy-pages@v4
