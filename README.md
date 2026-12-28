@@ -7,15 +7,22 @@ I built this for myself and run it at home. The whole project is here: the captu
 ## How it works
 
 ```mermaid
-flowchart TB
-  P["Phone<br/>voice, text or link"] --> I["Intake<br/>saves the original"]
-  I --> W["Speech recognition<br/>and language model"]
-  W --> V[("Markdown vault<br/>published to Git")]
-  V --> A["Proposer agent<br/>suggests a next step"]
-  A --> D{"You decide"}
-  D -->|revise| A
-  D -->|approve| R["Runner agent<br/>does the work"]
-  R -->|result note| V
+flowchart LR
+  subgraph Note ["Write the note"]
+    direction TB
+    P["Phone<br/>voice, text or link"] --> I["Intake<br/>saves the original"]
+    I --> W["Speech recognition<br/>and language model"]
+    W --> V[("Markdown vault<br/>published to Git")]
+  end
+  subgraph Work ["Act on it"]
+    direction TB
+    A["Proposer agent<br/>suggests a next step"] --> D{"You decide"}
+    D -->|revise| A
+    D -->|approve| R["Runner agent<br/>adds a result note"]
+  end
+  Note --> Work
+  style Note fill:none,stroke:#9370db
+  style Work fill:none,stroke:#9370db
 ```
 
 - **Built not to lose a thought.** The phone keeps a capture until intake confirms it. Intake saves the original first, then works through a durable job queue that survives restarts and outages.
