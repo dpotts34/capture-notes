@@ -94,7 +94,7 @@ You can mix local and hosted services. The backup model has its own `VOICE_LLM_F
 Intake serves a small web app at its root (`/`, by default `http://127.0.0.1:8791/`). It has two tabs:
 
 - **Capture** opens on recording: tap to talk, tap to stop, listen back, then send or discard. **Type** writes a note. **Forward** takes text or a link (or **Paste clipboard**) with an optional typed or spoken comment.
-- **History** (`/history`) lists each note once, with your own words and where it stands. **Needs you** holds waiting [proposals](#proposals) and anything that failed; **Working**, **Done** and **All** hold the rest. The number beside History is how many notes need you.
+- **History** (`/history`) lists each note once, with your own words and where it stands. **Needs you** holds waiting [proposals](#proposals) and anything that failed; **Working**, **Done** and **All** hold the rest. It opens on the first tab with something in it, and keeps the tab you choose until you close the app. The number beside History is how many notes need you.
 
 Opening a note shows its timeline: what you captured (with its recording), the note, each proposal, what you decided and the result. **Review proposal** opens the proposal as a page, with any questions directly above the box that answers them. **Revise** asks what should change, typed or spoken, and brings back a new proposal. A note captured on another device shows its text but not its recording.
 

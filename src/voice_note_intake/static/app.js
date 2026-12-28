@@ -286,10 +286,15 @@ async function refreshThreads() {
 // ---- History
 
 const TABS = ["you", "work", "done", "all"];
-let tab = null;
+// The tab last chosen, kept until the app is closed: opening a notification reloads the page.
+let tab = window.sessionStorage.getItem("history-tab");
+function chooseTab(name) {
+  tab = name;
+  window.sessionStorage.setItem("history-tab", name);
+}
 function tabFromAddress() {
   const wanted = window.location.hash.slice(1);
-  tab = TABS.includes(wanted) ? wanted : null;
+  if (TABS.includes(wanted)) chooseTab(wanted);
 }
 
 function drawHistory(all, needs) {
@@ -956,7 +961,7 @@ async function start() {
   }
   for (const button of document.querySelectorAll("[data-tab]")) {
     button.addEventListener("click", () => {
-      tab = button.dataset.tab;
+      chooseTab(button.dataset.tab);
       window.history.replaceState(window.history.state, "", `/history#${tab}`);
       $("#history-scroll").scrollTop = 0;
       draw();

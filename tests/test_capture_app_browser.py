@@ -735,3 +735,51 @@ async def test_revise_asks_what_to_change_in_place(available_config, monkeypatch
                     await other.get_by_text("Think about a plan.").wait_for()
         finally:
             await browser.close()
+
+
+@pytest.mark.asyncio
+async def test_history_keeps_the_chosen_tab_while_the_app_is_open(available_config):
+    from voice_note_intake.main import create_app
+
+    async with async_playwright() as playwright:
+        if not Path(playwright.chromium.executable_path).is_file():
+            pytest.skip("Playwright Chromium is not installed")
+        browser = await playwright.chromium.launch()
+        try:
+            async with TestServer(create_app(available_config)) as server:
+                context = await browser.new_context()
+                # Captures that cannot be sent stay under Working.
+                await context.route("**/v1/voice-notes", lambda route: route.abort())
+                page = await context.new_page()
+                pressed = page.locator("[data-tab][aria-pressed=true]")
+                history = page.locator("[data-nav=history]")
+                await page.goto(str(server.make_url("/")))
+                await send_typed(page, "Water the plants.")
+                await page.locator("[data-nav=capture]").click()
+                await history.click()
+                assert await pressed.get_attribute("data-tab") == "work"
+
+                await page.locator("[data-tab=all]").click()
+                await page.locator("[data-nav=capture]").click()
+                await history.click()
+                assert await pressed.get_attribute("data-tab") == "all"
+
+                await row(page, "Water the plants.").get_by_role("link").click()
+                await page.locator("#view-note").wait_for()
+                await history.click()
+                assert await pressed.get_attribute("data-tab") == "all"
+
+                # A notification loads a page afresh in the open app.
+                await page.locator("[data-tab=done]").click()
+                await page.goto(str(server.make_url("/")))
+                await history.click()
+                assert await pressed.get_attribute("data-tab") == "done"
+
+                # Opened anew, the app starts on what has something in it again.
+                await page.close()
+                page = await context.new_page()
+                await page.goto(str(server.make_url("/history")))
+                await row(page, "Water the plants.").wait_for()
+                assert await page.locator("[data-tab][aria-pressed=true]").get_attribute("data-tab") == "work"
+        finally:
+            await browser.close()
