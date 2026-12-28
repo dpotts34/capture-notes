@@ -1,6 +1,6 @@
 importScripts("./push-target.js");
 
-const CACHE = "capture-shell-v15";
+const CACHE = "capture-shell-v16";
 const SHELL = [
   "./",
   "./app.css",

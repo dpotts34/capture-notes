@@ -661,3 +661,34 @@ async def test_voice_cleanup_and_formatting_share_one_cleanup_pass(base_config):
     assert "um raw transcript" in contents[0]
     assert "Cleaned transcript." in contents[1]
     assert action.body.endswith("# Transcript\n\nCleaned transcript.")
+
+
+@pytest.mark.asyncio
+async def test_cleanup_knows_the_terms_in_the_owners_list(base_config, tmp_path):
+    prompts = []
+
+    async def handler(request):
+        body = await request.json()
+        prompts.append(body["messages"][0]["content"])
+        content = (
+            '{"title":"T","body":"B","tags":["x"],"summary":"S"}'
+            if "response_format" in body
+            else "Cleaned."
+        )
+        return web.json_response({"choices": [{"message": {"content": content}, "finish_reason": "stop"}]})
+
+    app = web.Application()
+    app.router.add_post("/llm", handler)
+    terms = tmp_path / "terms.md"
+    terms.write_text("# Names\n\nOne per line.\n\n- Example 4 E4B\n- Widget {v2}\n-\n", encoding="utf-8")
+    async with TestServer(app) as server:
+        config = replace(base_config, llm_url=str(server.make_url("/llm")), terms_file=terms)
+        async with ExternalClients(config) as clients:
+            action = await clients.format_note("raw")
+            assert action.transcript == "Cleaned."
+            assert "<terms>\nExample 4 E4B\nWidget {v2}\n</terms>" in prompts[0]
+            assert "One per line." not in prompts[0]
+            # A list that cannot be read never costs a capture.
+            terms.unlink()
+            assert await clients.clean_transcript("raw") == "Cleaned."
+            assert "<terms>" not in prompts[-1]

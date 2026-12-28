@@ -54,14 +54,17 @@ function navigate(url, { replace = false } = {}) {
 }
 
 let shown = null;
-const scrolled = new Map();
+const scrolled = new Map(); // where the history list and each note were left
+// The history screen last open: History returns to it from Capture. Kept until the app is closed.
+let historyPlace = window.sessionStorage.getItem("history-place") || "/history";
+const scroller = key => (key.startsWith("history:") ? $("#history-scroll") : key.startsWith("note:") ? $("#note-steps") : null);
 function showScreen({ focus = true } = {}) {
   const screen = currentScreen();
   const key = `${screen.name}:${screen.id || ""}`;
   if (shown === key) return;
   if (shown) {
-    const list = $("#history-scroll");
-    if (shown.startsWith("history:")) scrolled.set("history", list.scrollTop);
+    const list = scroller(shown);
+    if (list) scrolled.set(shown, list.scrollTop);
     if (isRecording()) stopRecording();
     releasePlayers($("#note-steps"));
   }
@@ -76,11 +79,20 @@ function showScreen({ focus = true } = {}) {
     if (link.dataset.nav === tab) link.setAttribute("aria-current", "page");
     else link.removeAttribute("aria-current");
   }
+  if (tab === "history") {
+    historyPlace = address();
+    window.sessionStorage.setItem("history-place", historyPlace);
+  }
+  // On a history screen, History leads back to the list.
+  $("[data-nav=history]").setAttribute("href", tab === "history" ? "/history" : historyPlace);
   drawn.clear();
   if (screen.name === "proposal") openProposal(screen.id);
   if (screen.name === "history") tabFromAddress();
   draw();
-  if (screen.name === "history") $("#history-scroll").scrollTop = scrolled.get("history") || 0;
+  if (screen.name === "history" || scrolled.has(key)) {
+    const list = scroller(key);
+    if (list) list.scrollTop = scrolled.get(key) || 0;
+  }
   if (screen.name !== "capture") refreshProposals();
   document.title = { capture: "Capture", history: "History", note: "Note", proposal: "Proposal" }[screen.name];
   if (focus) $(`#view-${screen.name} h1`)?.focus({ preventScroll: true });
@@ -641,6 +653,7 @@ function drawProposal(proposal) {
   if (!active) {
     reading.append(links);
     view.replaceChildren(page);
+    if (proposal.status === "skipped") view.append(reopenDock(id));
     return;
   }
 
@@ -681,24 +694,36 @@ function drawProposal(proposal) {
   reading.append(answer, links);
 
   const buttons = el("div", { class: "keys decide" }, ...(pending || retry ? [skip] : []), ...(pending ? [revise] : []), approve);
-  const changeTitle = el("h2", { id: "change-title" }, "What should change?");
+  // Skip and Revise open the same panel first, so a comment can go with either.
+  const changeTitle = el("h2", { id: "change-title" });
   const changeHome = el("div", {});
   const cancel = el("button", { class: "key", type: "button" }, "Cancel");
-  const send = el("button", { class: "key primary", type: "button" }, "Send changes");
+  const send = el("button", { class: "key primary", type: "button" });
   const change = el("div", { class: "change", role: "group", "aria-labelledby": "change-title", hidden: true },
     changeTitle, changeHome, el("div", { class: "keys split" }, cancel, send));
   view.replaceChildren(page, el("div", { class: "dock" }, problem, buttons, change));
   picker?.start();
 
-  function showChange(open) {
-    change.hidden = !open;
-    buttons.hidden = open;
+  let changing = null; // "revise" or "skip" while the panel is open
+  function showChange(action) {
+    const opener = changing === "skip" ? skip : revise;
+    changing = action;
+    change.hidden = !action;
+    buttons.hidden = Boolean(action);
     problem.textContent = "";
     // One comment box: it moves here with whatever was already typed or said.
-    (open ? changeHome : replyHome).append(reply.element);
-    reply.setLabel(open ? "What should change?" : replyLabel);
-    if (open) reply.focus();
-    else revise.focus();
+    (action ? changeHome : replyHome).append(reply.element);
+    if (!action) {
+      reply.setLabel(replyLabel);
+      opener.focus();
+      return;
+    }
+    const skipping = action === "skip";
+    changeTitle.textContent = skipping ? "Skip this proposal?" : "What should change?";
+    send.textContent = skipping ? "Skip proposal" : "Send changes";
+    reply.setLabel(skipping ? "Add a comment (optional)" : "What should change?");
+    if (skipping) send.focus();
+    else reply.focus();
   }
 
   async function decide(action, button, busyText) {
@@ -747,10 +772,11 @@ function drawProposal(proposal) {
     navigate(back, { replace: true });
   }
   approve.addEventListener("click", () => decide(retry ? "retry" : "approve", approve, retry ? "Retrying…" : "Approving…"));
-  skip.addEventListener("click", () => decide("skip", skip, "Skipping…"));
-  revise.addEventListener("click", () => showChange(true));
-  cancel.addEventListener("click", () => showChange(false));
+  skip.addEventListener("click", () => showChange("skip"));
+  revise.addEventListener("click", () => showChange("revise"));
+  cancel.addEventListener("click", () => showChange(null));
   send.addEventListener("click", () => {
+    if (changing === "skip") return decide("skip", send, "Skipping…");
     if (!reply.hasContent()) {
       problem.textContent = "Say or write what should change.";
       reply.focus();
@@ -758,6 +784,30 @@ function drawProposal(proposal) {
     }
     decide("revise", send, "Writing a new proposal…");
   });
+}
+
+// A skipped proposal can be put back to wait for a decision.
+function reopenDock(id) {
+  const problem = el("p", { class: "message error", role: "alert" });
+  const reopen = el("button", { class: "key", type: "button" }, "Reopen proposal");
+  reopen.addEventListener("click", async () => {
+    reopen.disabled = true;
+    problem.textContent = "";
+    try {
+      const response = await fetch(`/v1/proposals/${encodeURIComponent(id)}/decision`, {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "reopen" }),
+      });
+      if (!response.ok) throw new Error(await response.text() || "Could not reopen the proposal.");
+    } catch (error) {
+      problem.textContent = error instanceof TypeError ? "Could not reach the server. Check your connection and try again." : error.message;
+      reopen.disabled = false;
+      return;
+    }
+    toast("Reopened.");
+    refreshProposals();
+    if (openedProposal === id && currentScreen().name === "proposal") openProposal(id);
+  });
+  return el("div", { class: "dock" }, problem, el("div", { class: "keys" }, reopen));
 }
 
 function sourceText(proposal) {

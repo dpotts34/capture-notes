@@ -383,6 +383,16 @@ class Worker:
                     job.request_id, self.owner, self.lease_seconds
                 ):
                     action = await self.clients.format_note(transcript)
+                if action.transcript:
+                    with self.store.claimed_effect(
+                        job.request_id, self.owner, self.lease_seconds
+                    ):
+                        await _settled_to_thread(
+                            self._save_transcript,
+                            job.request_id,
+                            action.transcript,
+                            ".clean.txt",
+                        )
         if job.status == "formatting":
             job = self.store.transition(
                 job.request_id,
@@ -624,10 +634,12 @@ class Worker:
         ):
             raise OSError("archive directory changed during write")
 
-    def _save_transcript(self, request_id: str, transcript: str) -> Path:
+    def _save_transcript(
+        self, request_id: str, transcript: str, ending: str = ".txt"
+    ) -> Path:
         directory = self.config.state_dir / "transcripts"
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-        final = directory / f"{request_id}.txt"
+        final = directory / f"{request_id}{ending}"
         fd, name = tempfile.mkstemp(prefix=".transcript-", dir=directory)
         temporary = Path(name)
         try:

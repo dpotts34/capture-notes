@@ -76,6 +76,7 @@ class Config:
     llm_request_format: str = "llama.cpp"
     llm_fallback_api_key: str | None = field(default=None, repr=False)
     llm_fallback_request_format: str = "llama.cpp"
+    terms_file: Path | None = None
     page_fetch_url: str | None = None
     page_fetch_api_key: str | None = field(default=None, repr=False)
     page_fetch_timeout_seconds: float = 30
@@ -240,6 +241,9 @@ class Config:
             max_text_bytes=int(
                 os.environ.get("VOICE_MAX_TEXT_BYTES", str(1024 * 1024))
             ),
+            terms_file=Path(terms).expanduser()
+            if (terms := _env_optional("VOICE_TERMS_FILE"))
+            else None,
             page_fetch_url=os.environ.get("VOICE_PAGE_FETCH_URL", "").rstrip("/")
             or None,
             page_fetch_api_key=os.environ.get("VOICE_PAGE_FETCH_API_KEY") or None,

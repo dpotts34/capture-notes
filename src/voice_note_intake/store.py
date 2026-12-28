@@ -1453,6 +1453,18 @@ class JobStore:
             db.commit()
         return True
 
+    def reopen_proposal(self, proposal_id: str) -> bool:
+        """Put a skipped proposal back to pending, without its earlier failed run."""
+        with closing(self._connect()) as db, db:
+            cursor = db.execute(
+                "UPDATE proposals SET status = 'pending', runner = NULL, "
+                "runner_session_ref = NULL, run_error = NULL, approved_at = NULL, "
+                "completed_at = NULL, updated_at = ? "
+                "WHERE proposal_id = ? AND status = 'skipped'",
+                (datetime.now(UTC).isoformat(), proposal_id),
+            )
+        return cursor.rowcount == 1
+
     def claim_due_reminders(
         self, now: datetime, lease_seconds: int = 60
     ) -> list[dict[str, Any]]:

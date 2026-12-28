@@ -89,14 +89,26 @@ VOICE_LLM_REQUEST_FORMAT=openai
 
 You can mix local and hosted services. The backup model has its own `VOICE_LLM_FALLBACK_API_KEY` and `VOICE_LLM_FALLBACK_REQUEST_FORMAT`, so a local model can fall back to a hosted one; the main key is never sent to the backup. Vault search takes `VOICE_EMBEDDING_API_KEY`. A hosted service receives your recordings or the text of your captures.
 
+### Names and technical terms
+
+Speech recognition misspells names it doesn't know. List yours in a text or Markdown file and set `VOICE_TERMS_FILE` to its path. Each line starting with `- ` is a term, spelled the way you want it (up to 300); other lines are ignored:
+
+```markdown
+- Gemma 4 E4B
+- Tailscale
+- Llama.cpp (often heard as "llama see pee pee")
+```
+
+The list goes to the language model that cleans up each recording. It is read every time, so edits apply to the next one without a restart. A note in your vault works, so you can edit it from your phone. Leave out names that are also everyday words. Spoken comments on proposals are not cleaned up.
+
 ## Capture app
 
 Intake serves a small web app at its root (`/`, by default `http://127.0.0.1:8791/`). It has two tabs:
 
 - **Capture** opens on recording: tap to talk, tap to stop, listen back, then send or discard. **Type** writes a note. **Forward** takes text or a link (or **Paste clipboard**) with an optional typed or spoken comment.
-- **History** (`/history`) lists each note once, with your own words and where it stands. **Needs you** holds waiting [proposals](#proposals) and anything that failed; **Working**, **Done** and **All** hold the rest. It opens on the first tab with something in it, and keeps the tab you choose until you close the app. The number beside History is how many notes need you.
+- **History** (`/history`) lists each note once, with your own words and where it stands. **Needs you** holds waiting [proposals](#proposals) and anything that failed; **Working**, **Done** and **All** hold the rest. It opens on the first tab with something in it, and keeps the tab you choose until you close the app. Coming back from **Capture** reopens the note you were on; tap **History** again for the list. The number beside History is how many notes need you.
 
-Opening a note shows its timeline: what you captured (with its recording), the note, each proposal, what you decided and the result. **Review proposal** opens the proposal as a page, with any questions directly above the box that answers them. **Revise** asks what should change, typed or spoken, and brings back a new proposal. A note captured on another device shows its text but not its recording.
+Opening a note shows its timeline: what you captured (with its recording), the note, each proposal, what you decided and the result. **Review proposal** opens the proposal as a page, with any questions directly above the box that answers them. **Revise** asks what should change, typed or spoken, and brings back a new proposal. **Skip** offers the same box for an optional comment, and a skipped proposal can be reopened from its page. A note captured on another device shows its text but not its recording.
 
 Every way of capturing lets you start a new thread or add to a recent one. Every capture is first saved in an IndexedDB outbox on the device. The app retries sending while it is open until intake confirms receipt, then follows the job until it is completed or failed. Completed and failed local copies are kept for `VOICE_CAPTURE_RETENTION_DAYS` days after they finish (default `30`, at least `1`) and can be exported from their timeline (the recording, or the text as a `.txt` file). Captures still waiting to send are never deleted by retention. A failed capture shows a Retry button, which continues from the last finished step; if its note was already written, the note is kept, including any edits. The manifest and service worker cache the app shell so it opens offline and can be added to a phone's home screen.
 
@@ -332,7 +344,7 @@ curl --fail-with-body -F "forwarded_text=@shared-text.txt;type=text/plain" \
 
 The comment recording is archived, transcribed and cleaned; the forwarded text is never cleaned. Do not send both comment fields.
 
-HTTP `202` means the capture and SQLite job are saved, not completed. Poll for `completed` or `failed`. The job includes the `transcript` of a recording once speech recognition has run. Notes are create-only; no unrelated files are overwritten. They are written to the inbox folder and grouped by `<threads folder>/<thread_id>.md`. `VOICE_INBOX` and `VOICE_THREADS` select those two folder names inside the vault. They default to `Voice Inbox` and `Voice Threads`, must be different, and must each be a single safe vault-relative folder name (no `/`, no `..`). Shared thread IDs do not give the LLM earlier conversation. To rename the folders of an existing vault, see [Move capture folders](#move-capture-folders).
+HTTP `202` means the capture and SQLite job are saved, not completed. Poll for `completed` or `failed`. The job includes the `transcript` of a recording once speech recognition has run, replaced by the cleaned one when the note is formatted. Notes are create-only; no unrelated files are overwritten. They are written to the inbox folder and grouped by `<threads folder>/<thread_id>.md`. `VOICE_INBOX` and `VOICE_THREADS` select those two folder names inside the vault. They default to `Voice Inbox` and `Voice Threads`, must be different, and must each be a single safe vault-relative folder name (no `/`, no `..`). Shared thread IDs do not give the LLM earlier conversation. To rename the folders of an existing vault, see [Move capture folders](#move-capture-folders).
 
 Each new voice note ends with `# Transcript`. The model first cleans dictation with the [OpenWhispr prompt](https://github.com/OpenWhispr/openwhispr/blob/3577e5c9b2b06f7667a4b9d489935addba488341/src/locales/en/prompts.json), then makes the shorter note from that cleaned text. Code appends the cleaned transcript unchanged, outside the summarization step. Raw ASR text stays in `VOICE_STATE_DIR/transcripts/`. Existing notes stay unchanged. [Prompt credit and MIT terms](../THIRD_PARTY_NOTICES.md#openwhispr-cleanup-prompt).
 

@@ -37,7 +37,11 @@ async def fake_services():
     async def asr(_request):
         return web.json_response({"text": "unused by typed notes"})
 
-    async def llm(_request):
+    async def llm(request):
+        if "response_format" not in await request.json():
+            return web.json_response(
+                {"choices": [{"message": {"content": "Heard, then cleaned up."}}]}
+            )
         return web.json_response(
             {
                 "choices": [
@@ -249,6 +253,7 @@ async def test_proposal_page_records_a_spoken_comment(available_config, monkeypa
                         "button", name="Play spoken comment"
                     ).wait_for()
                     await page.get_by_role("button", name="Skip").click()
+                    await page.get_by_role("button", name="Skip proposal").click()
                     await page.get_by_text("Skipped.").wait_for(timeout=15000)
                     await page.get_by_text("You skipped it").wait_for()
 
@@ -498,9 +503,9 @@ async def test_record_and_forward_capture_media_and_shortcut_handoff(available_c
                     )
                     assert accepted[0]["form"] == "voice"
                     voice_thread = accepted[0]["thread_id"]
-                    # The timeline shows what was heard, and its recording.
+                    # The timeline shows the cleaned transcript, and its recording.
                     steps = page.locator("#note-steps")
-                    await steps.get_by_text("unused by typed notes").wait_for()
+                    await steps.get_by_text("Heard, then cleaned up.").wait_for()
                     await steps.get_by_role("button", name="Play voice note").wait_for()
 
                     # The timeline refreshes every 1.5 s, and must not replace a player
@@ -781,5 +786,57 @@ async def test_history_keeps_the_chosen_tab_while_the_app_is_open(available_conf
                 await page.goto(str(server.make_url("/history")))
                 await row(page, "Water the plants.").wait_for()
                 assert await page.locator("[data-tab][aria-pressed=true]").get_attribute("data-tab") == "work"
+        finally:
+            await browser.close()
+
+
+@pytest.mark.asyncio
+async def test_history_returns_to_the_open_note(available_config):
+    from voice_note_intake.main import create_app
+
+    async with async_playwright() as playwright:
+        if not Path(playwright.chromium.executable_path).is_file():
+            pytest.skip("Playwright Chromium is not installed")
+        browser = await playwright.chromium.launch()
+        try:
+            async with TestServer(create_app(available_config)) as server:
+                context = await browser.new_context(
+                    viewport={"width": 390, "height": 400}
+                )
+                await context.route("**/v1/voice-notes", lambda route: route.abort())
+                page = await context.new_page()
+                capture = page.locator("[data-nav=capture]")
+                history = page.locator("[data-nav=history]")
+                await page.goto(str(server.make_url("/")))
+                await send_typed(page, "Water the plants.\n" * 60)
+                await history.click()
+                await row(page, "Water the plants.").get_by_role("link").click()
+                await page.locator("#view-note").wait_for()
+                note = page.url
+                await page.locator("#note-steps").evaluate(
+                    "steps => { steps.scrollTop = 120; }"
+                )
+
+                await capture.click()
+                await page.locator("#view-capture").wait_for()
+                await history.click()
+                await page.locator("#view-note").wait_for()
+                assert page.url == note
+                assert (
+                    await page.locator("#note-steps").evaluate("steps => steps.scrollTop")
+                    == 120
+                )
+
+                # From the note, both Back and History lead to the list.
+                await page.get_by_role("link", name="Back to history").click()
+                await page.locator("#view-history").wait_for()
+                await row(page, "Water the plants.").get_by_role("link").click()
+                await history.click()
+                await page.locator("#view-history").wait_for()
+
+                # The list is then what History returns to.
+                await capture.click()
+                await history.click()
+                await page.locator("#view-history").wait_for()
         finally:
             await browser.close()

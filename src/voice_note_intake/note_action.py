@@ -15,6 +15,8 @@ class NoteAction:
     body: str
     tags: tuple[str, ...]
     summary: str
+    # A voice capture's transcript after cleanup, which the capture app shows.
+    transcript: str | None = None
 
 
 def tag_error(tag: str) -> str | None:

@@ -157,8 +157,10 @@ def add_proposal_routes(
                 effort = payload.get("effort")
                 comment = payload.get("comment")
                 proposed_at = payload.get("proposed_at")
-            if action not in {"approve", "retry", "skip", "revise"}:
-                raise ValueError("action must be approve, retry, skip, or revise")
+            if action not in {"approve", "retry", "skip", "revise", "reopen"}:
+                raise ValueError(
+                    "action must be approve, retry, skip, revise, or reopen"
+                )
             if comment is not None and not isinstance(comment, str):
                 raise ValueError("comment must be text")
             if comment and comment.strip() and audio is not None:
@@ -250,7 +252,14 @@ def add_proposal_routes(
                     raise web.HTTPConflict(text="proposal was already decided")
                 wake_scheduler()
                 return web.json_response(replacement)
-            changed = store.decide_proposal(
+            if action == "reopen":
+                if comment is not None:
+                    raise ValueError("reopening takes no comment")
+                if not store.reopen_proposal(proposal_id):
+                    raise web.HTTPConflict(
+                        text="only skipped proposals can be reopened"
+                    )
+            elif not store.decide_proposal(
                 proposal_id,
                 "approved" if action == "approve" else "skipped",
                 comment=comment,
@@ -258,8 +267,7 @@ def add_proposal_routes(
                 audio_path=audio_path,
                 proposed_at=proposed_at,
                 now=now,
-            )
-            if not changed:
+            ):
                 raise web.HTTPConflict(text="proposal was already decided")
             request_id = proposal.get("request_id")
             if run_service is not None and isinstance(request_id, str):

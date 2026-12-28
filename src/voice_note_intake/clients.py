@@ -4,6 +4,7 @@ import asyncio
 import json
 import hashlib
 import ipaddress
+import logging
 import os
 import socket
 import stat
@@ -16,6 +17,8 @@ import aiohttp
 from .config import Config
 from .note_action import InvalidNoteAction, NoteAction, parse_note_action
 from .web_push import PushMessage, WebPushSender
+
+log = logging.getLogger(__name__)
 
 # Push services accept roughly 4 KiB of encrypted payload; keep the body well inside it.
 PUSH_BODY_CHARACTERS = 300
@@ -146,6 +149,28 @@ Output: Send it by Friday.
 
 OUTPUT: exactly the cleaned transcript and nothing else — no preamble, labels, quotes, tags, commentary, or answers. Empty or filler-only input → empty output."""
 
+TERMS_PROMPT = """
+
+KNOWN TERMS: names this speaker uses, spelled correctly. Speech recognition often mishears them. When words in the transcript sound like one of these and the context fits, write the known term. Never add a term that was not said, and leave words that merely resemble one alone.
+<terms>
+{terms}
+</terms>"""
+MAX_TERMS = 300
+
+
+def read_terms(path: Path | None) -> list[str]:
+    """The names in the owner's list: every line that starts with "- "."""
+    if path is None:
+        return []
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError):
+        # A capture is worth more than its spelling.
+        log.warning("could not read the terms file; cleaning without it")
+        return []
+    terms = [line[2:].strip()[:200] for line in lines if line.startswith("- ")]
+    return [term for term in terms if term][:MAX_TERMS]
+
 
 class ExternalClients:
     def __init__(self, config: Config):
@@ -243,10 +268,13 @@ class ExternalClients:
 
     async def clean_transcript(self, transcript: str) -> str:
         last_error: Exception | None = None
+        prompt = CLEANUP_PROMPT
+        if terms := await asyncio.to_thread(read_terms, self.config.terms_file):
+            prompt += TERMS_PROMPT.format(terms="\n".join(terms))
         for target in self._targets():
             try:
                 messages = [
-                    {"role": "system", "content": CLEANUP_PROMPT},
+                    {"role": "system", "content": prompt},
                     {
                         "role": "user",
                         "content": f"<transcript>\n{transcript}\n</transcript>",
@@ -312,7 +340,11 @@ class ExternalClients:
                                 "note and transcript exceed body limit"
                             )
                         return NoteAction(
-                            action.title, body, action.tags, action.summary
+                            action.title,
+                            body,
+                            action.tags,
+                            action.summary,
+                            transcript=cleaned,
                         )
                     except (
                         KeyError,

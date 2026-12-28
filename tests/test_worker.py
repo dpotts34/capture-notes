@@ -293,6 +293,12 @@ async def test_pipeline_is_durable_in_order(services, tmp_path: Path):
     ]
     assert Path(saved.archive_path).read_bytes() == b"voice"
     assert Path(saved.transcript_path).read_text() == "raw transcript"
+    # Kept beside what was heard, for the capture app.
+    cleaned = Path(saved.transcript_path).with_suffix(".clean.txt").read_text()
+    assert (config.vault_dir / saved.note_path).read_text().rstrip().endswith(cleaned)
+    from voice_note_intake.api import _transcript
+
+    assert _transcript(saved) == cleaned.strip()
     assert (config.vault_dir / saved.note_path).is_file()
     assert saved.note_sha256 == hashlib.sha256((config.vault_dir / saved.note_path).read_bytes()).hexdigest()
     assert "completed" in seen["notifies"][-1]["message"].lower()

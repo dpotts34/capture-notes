@@ -295,13 +295,17 @@ async def _get_job(request: web.Request) -> web.Response:
 
 
 def _transcript(job: Job) -> str | None:
-    """What speech recognition heard in the recording, once it has run."""
+    """What was said in the recording: cleaned up once that has run, else as heard."""
     if not job.transcript_path:
         return None
-    try:
-        return Path(job.transcript_path).read_text(encoding="utf-8").strip() or None
-    except (OSError, UnicodeDecodeError):
-        return None
+    heard = Path(job.transcript_path)
+    for path in (heard.with_suffix(".clean.txt"), heard):
+        try:
+            if text := path.read_text(encoding="utf-8").strip():
+                return text
+        except (OSError, UnicodeDecodeError):
+            continue
+    return None
 
 
 async def _retry_job(request: web.Request) -> web.Response:

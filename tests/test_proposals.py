@@ -495,13 +495,35 @@ async def test_browser_can_edit_reminder_approve_and_skip(
                     await page.get_by_role("textbox", name="Add a comment").fill(
                         "Skip this for now."
                     )
-                    await page.get_by_role("button", name="Skip").click()
+                    skip = page.get_by_role("button", name="Skip", exact=True)
+                    comment = page.get_by_role("textbox", name="Add a comment")
+                    # Skip asks first, keeping what was typed; Cancel decides nothing.
+                    await skip.click()
+                    assert await comment.input_value() == "Skip this for now."
+                    await page.get_by_role("button", name="Cancel").click()
+                    await skip.click()
+                    await page.get_by_role("button", name="Skip proposal").click()
                     await page.get_by_text("You skipped it").wait_for()
                     skipped = await (
                         await client.get(f"/v1/proposals/{research['proposal_id']}")
                     ).json()
                     assert skipped["status"] == "skipped"
                     assert skipped["comments"][0]["text"] == "Skip this for now."
+
+                    await page.locator(
+                        f"#note-steps a[href='/proposals/{research['proposal_id']}']"
+                    ).click()
+                    await page.get_by_role("button", name="Reopen proposal").click()
+                    await skip.wait_for()
+                    detail = f"/v1/proposals/{research['proposal_id']}"
+                    reopened = await (await client.get(detail)).json()
+                    assert reopened["status"] == "pending"
+                    # The comment stays, and only a skipped proposal can be reopened.
+                    assert len(reopened["comments"]) == 1
+                    again = await client.post(
+                        f"{detail}/decision", json={"action": "reopen"}
+                    )
+                    assert again.status == 409
                 finally:
                     await browser.close()
 
@@ -1427,6 +1449,7 @@ async def test_browser_builds_runner_controls_from_capabilities(
                 assert await model.input_value() == "b-2"
                 assert await page.get_by_role("button", name="Revise").count() == 0
                 await page.get_by_role("button", name="Skip").click()
+                await page.get_by_role("button", name="Skip proposal").click()
                 await page.get_by_text("You skipped it").wait_for()
                 assert (
                     await (
