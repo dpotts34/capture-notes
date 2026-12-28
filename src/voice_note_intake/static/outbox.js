@@ -116,12 +116,15 @@ async function send(capture) {
   await saveCapture(capture);
 }
 
+// Raise this to make every device read its finished captures once more.
+const DETAILS_VERSION = 2;
+
 // What the server knows that this copy lacks: progress, or, for a finished
 // capture stored by an earlier version, what was said and where its note is.
 const needsJob = capture =>
   !["completed", "failed"].includes(capture.status) ||
   (capture.status === "failed" && capture.noteSaved === undefined) ||
-  (capture.status === "completed" && !capture.detailsRead);
+  (capture.status === "completed" && capture.detailsRead !== DETAILS_VERSION);
 
 async function refreshJob(capture) {
   if (!needsJob(capture)) return;
@@ -129,7 +132,7 @@ async function refreshJob(capture) {
     const response = await fetch(`/v1/jobs/${encodeURIComponent(capture.requestId)}`, { cache: "no-store" });
     if (response.ok) applyJob(capture, await response.json());
     else if (response.status !== 404 || capture.status !== "completed") return;
-    if (capture.status === "completed") capture.detailsRead = true;
+    if (capture.status === "completed") capture.detailsRead = DETAILS_VERSION;
     await saveCapture(capture);
   } catch (_error) {
     // Keep the last known stage and try again on the next pump.

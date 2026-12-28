@@ -526,6 +526,15 @@ async def test_record_and_forward_capture_media_and_shortcut_handoff(available_c
                     await page.evaluate("player.pause()")
                     await steps.get_by_text("changed meanwhile").wait_for(timeout=5000)
 
+                    # A finished capture an earlier version stored is read once more.
+                    await page.evaluate(
+                        WITH_STORE,
+                        f"""Object.assign(store.get('{accepted[0]["request_id"]}'), {{
+                          onsuccess: event => store.put({{ ...event.target.result, detailsRead: true }})
+                        }})""",
+                    )
+                    await steps.get_by_text("Heard, then cleaned up.").wait_for()
+
                     await page.goto(str(server.make_url("/?text=Shortcut%20handoff")))
                     await page.get_by_role("heading", name="Forward").wait_for()
                     forwarded = page.get_by_label("Forwarded text or link")
