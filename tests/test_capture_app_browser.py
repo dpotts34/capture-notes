@@ -573,6 +573,10 @@ async def test_record_and_forward_capture_media_and_shortcut_handoff(available_c
                         "button", name="Play spoken comment"
                     ).wait_for()
                     await page.get_by_role("button", name="Send", exact=True).click()
+                    # The previous capture's link gives way to this one's.
+                    await page.get_by_role(
+                        "link", name="Note written: Keep this for later."
+                    ).wait_for(state="hidden")
                     await page.get_by_role("link", name="Note written: ").click(
                         timeout=20000
                     )
@@ -836,6 +840,17 @@ async def test_history_returns_to_the_open_note(available_config):
                     == 120
                 )
 
+                # Closing the app does not lose the place.
+                await capture.click()
+                await page.close()
+                page = await context.new_page()
+                capture = page.locator("[data-nav=capture]")
+                history = page.locator("[data-nav=history]")
+                await page.goto(str(server.make_url("/")))
+                await history.click()
+                await page.locator("#view-note").wait_for()
+                assert page.url == note
+
                 # From the note, both Back and History lead to the list.
                 await page.get_by_role("link", name="Back to history").click()
                 await page.locator("#view-history").wait_for()
@@ -847,5 +862,80 @@ async def test_history_returns_to_the_open_note(available_config):
                 await capture.click()
                 await history.click()
                 await page.locator("#view-history").wait_for()
+
+                # Nor does it return to a note that is gone.
+                await page.goto(
+                    str(
+                        server.make_url(
+                            "/?capture=00000000-0000-4000-8000-000000000000"
+                        )
+                    )
+                )
+                await page.get_by_text("This note could not be found.").wait_for()
+                await page.goto(str(server.make_url("/")))
+                await history.click()
+                await page.locator("#view-history").wait_for()
+        finally:
+            await browser.close()
+
+
+@pytest.mark.asyncio
+async def test_a_new_version_loads_by_itself_but_never_over_a_draft(available_config):
+    from voice_note_intake import capture_app
+    from voice_note_intake.main import create_app
+
+    worker_file = capture_app.STATIC / "service-worker.js"
+    release = {"number": 0}
+
+    @web.middleware
+    async def releases(request, handler):
+        if request.path == "/service-worker.js" and release["number"]:
+            return web.Response(
+                text=worker_file.read_text(encoding="utf-8").replace(
+                    'const CACHE = "', f'const CACHE = "release-{release["number"]}-'
+                ),
+                content_type="text/javascript",
+                headers={"Cache-Control": "no-cache"},
+            )
+        return await handler(request)
+
+    async with async_playwright() as playwright:
+        if not Path(playwright.chromium.executable_path).is_file():
+            pytest.skip("Playwright Chromium is not installed")
+        browser = await playwright.chromium.launch()
+        try:
+            app = create_app(available_config)
+            app.middlewares.append(releases)
+            async with TestServer(app) as server:
+                page = await browser.new_page()
+                loads = []
+                page.on("load", lambda _page: loads.append(page.url))
+                controlled = "navigator.serviceWorker.controller !== null"
+                cached = "async name => (await caches.keys()).join().startsWith(name)"
+                foreground = "document.dispatchEvent(new Event('visibilitychange'))"
+                await page.goto(str(server.make_url("/")))
+                await page.wait_for_function(controlled)
+                # The first install is not an update.
+                await page.wait_for_timeout(2500)
+                assert len(loads) == 1
+
+                await page.reload()
+                await page.get_by_role("button", name="Type").click()
+                note = page.get_by_label("Your note")
+                await note.fill("half-written thought")
+                await note.blur()
+                release["number"] = 1
+                await page.evaluate(foreground)
+                await page.wait_for_function(cached, arg="release-1-")
+                await page.wait_for_timeout(2500)
+                assert len(loads) == 2
+                assert await note.input_value() == "half-written thought"
+
+                # Once nothing would be lost it loads, once.
+                async with page.expect_event("load"):
+                    await note.fill("")
+                    await note.blur()
+                await page.wait_for_timeout(2500)
+                assert len(loads) == 3
         finally:
             await browser.close()

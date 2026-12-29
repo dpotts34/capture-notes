@@ -55,8 +55,12 @@ function navigate(url, { replace = false } = {}) {
 
 let shown = null;
 const scrolled = new Map(); // where the history list and each note were left
-// The history screen last open: History returns to it from Capture. Kept until the app is closed.
-let historyPlace = window.sessionStorage.getItem("history-place") || "/history";
+// The history screen last open: History returns to it from Capture, also after the app was closed.
+let historyPlace = window.localStorage.getItem("history-place") || "/history";
+function keepHistoryPlace(url) {
+  historyPlace = url;
+  window.localStorage.setItem("history-place", url);
+}
 const scroller = key => (key.startsWith("history:") ? $("#history-scroll") : key.startsWith("note:") ? $("#note-steps") : null);
 function showScreen({ focus = true } = {}) {
   const screen = currentScreen();
@@ -79,10 +83,7 @@ function showScreen({ focus = true } = {}) {
     if (link.dataset.nav === tab) link.setAttribute("aria-current", "page");
     else link.removeAttribute("aria-current");
   }
-  if (tab === "history") {
-    historyPlace = address();
-    window.sessionStorage.setItem("history-place", historyPlace);
-  }
+  if (tab === "history") keepHistoryPlace(address());
   // On a history screen, History leads back to the list.
   $("[data-nav=history]").setAttribute("href", tab === "history" ? "/history" : historyPlace);
   drawn.clear();
@@ -484,6 +485,8 @@ function drawNote(all, id) {
   $("#next-proposal").hidden = !next;
   if (next) $("#next-proposal").href = `/proposals/${encodeURIComponent(next.proposal_id)}`;
   if (!entry) {
+    // Don't bring the owner back to a note that is gone.
+    if (jobs.get(id) !== null) keepHistoryPlace("/history");
     $("#note-heading").textContent = "Note";
     $("#note-steps").replaceChildren(el("li", {}, quiet(jobs.get(id) === null ? "Loading…" : "This note could not be found.")));
     return;
@@ -521,7 +524,9 @@ async function openProposal(id, { again = false } = {}) {
   } catch (error) {
     if (openedProposal !== id || again) return;
     // fetch() rejects with a TypeError when the server cannot be reached.
-    const text = error instanceof TypeError ? "Could not reach the server. Check your connection and try again." : error.message;
+    const offline = error instanceof TypeError;
+    if (!offline) keepHistoryPlace("/history");
+    const text = offline ? "Could not reach the server. Check your connection and try again." : error.message;
     view.replaceChildren(
       el("div", { class: "bar back pad" }, el("a", { class: "icon-button", href: "/history", "data-back": true, "aria-label": "Back to history" }, icon("back"))),
       el("p", { class: "message error pad", role: "alert" }, text));
@@ -844,6 +849,7 @@ function refreshProposals() {
 }
 
 async function tick() {
+  if (updated && canReload()) return window.location.reload();
   await refresh();
   refreshThreads();
   if (document.visibilityState !== "visible") return;
@@ -855,6 +861,15 @@ async function tick() {
 const hasDraft = () => isRecording() || Boolean(voice) || forwardComment.hasContent() ||
   Boolean($("#capture-text").value.trim() || $("#forwarded-text").value.trim()) ||
   [...replies.values()].some(reply => reply.hasContent());
+
+// A new version has taken over from the one this page came from, so the page is out of date.
+let updated = false;
+if (navigator.serviceWorker?.controller) {
+  navigator.serviceWorker.addEventListener("controllerchange", () => { updated = true; });
+}
+// Reloading must not lose or interrupt anything. A proposal can hold choices that aren't sent yet.
+const canReload = () => !hasDraft() && !deciding && currentScreen().name !== "proposal" &&
+  !isPlaying(document) && !document.activeElement?.matches("input, textarea, select");
 
 // A push the app was opened for without a notification click: go to its page once.
 async function openRecordedPushTarget() {
@@ -1055,6 +1070,8 @@ async function start() {
     if (document.visibilityState !== "visible") return;
     refreshProposals();
     openRecordedPushTarget();
+    // An app brought back from the background isn't loaded again, so look for a new version here.
+    navigator.serviceWorker?.getRegistration().then(found => found?.update()).catch(() => {});
   });
 }
 
