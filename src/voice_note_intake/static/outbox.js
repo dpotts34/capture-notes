@@ -50,6 +50,44 @@ function change(work) {
 }
 const saveCapture = capture => change(store => store.put(capture));
 
+// ---- The recording in progress, kept piece by piece until it is sent or discarded,
+// so it survives the app being closed. A database of its own: raising the version of
+// the outbox would lock out an older release.
+
+let recordingDatabase;
+function recordingPieces(mode, work) {
+  recordingDatabase ||= new Promise((resolve, reject) => {
+    const request = indexedDB.open("capture-recording", 1);
+    request.onupgradeneeded = () => request.result.createObjectStore("pieces", { keyPath: "index" });
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+  return recordingDatabase.then(opened => new Promise((resolve, reject) => {
+    const transaction = opened.transaction("pieces", mode);
+    const request = work(transaction.objectStore("pieces"));
+    transaction.oncomplete = () => resolve(request.result);
+    transaction.onerror = () => reject(transaction.error);
+    transaction.onabort = () => reject(transaction.error);
+  }));
+}
+// Failing to keep a piece must not disturb the recording itself.
+export const keepPiece = piece => recordingPieces("readwrite", pieces => pieces.put(piece)).catch(() => {});
+export const forgetRecording = () => recordingPieces("readwrite", pieces => pieces.clear()).catch(() => {});
+
+export async function keptRecording() {
+  const stored = await recordingPieces("readonly", pieces => pieces.getAll()).catch(() => []);
+  // Audio after a missing piece cannot be played, so stop at the first gap.
+  const gap = stored.findIndex((piece, index) => piece.index !== index);
+  const pieces = gap < 0 ? stored : stored.slice(0, gap);
+  if (!pieces.length) return null;
+  const { type } = pieces[0].blob;
+  return {
+    blob: new Blob(pieces.map(piece => piece.blob), { type: type.startsWith("audio/") ? type : "audio/mp4" }),
+    seconds: Math.max(1, Math.round(pieces.at(-1).seconds)),
+    levels: pieces.flatMap(piece => piece.levels),
+  };
+}
+
 export const audioName = (blob, name) => `${name}.${blob.type.includes("mp4") ? "mp4" : "webm"}`;
 
 function finishedAt(capture) {

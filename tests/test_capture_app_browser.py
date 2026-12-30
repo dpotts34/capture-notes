@@ -939,3 +939,131 @@ async def test_a_new_version_loads_by_itself_but_never_over_a_draft(available_co
                 assert len(loads) == 3
         finally:
             await browser.close()
+
+
+# Holds the microphone track, so a test can take it away as a phone does.
+PHONE = """
+window.lock = { refuse: false, held: 0, asked: 0 };
+Object.defineProperty(navigator, 'wakeLock', { configurable: true, value: {
+  request: async () => {
+    lock.asked += 1;
+    if (lock.refuse) throw new DOMException('Low power', 'NotAllowedError');
+    lock.held += 1;
+    const held = new EventTarget();
+    held.release = async () => { lock.held -= 1; held.dispatchEvent(new Event('release')); };
+    return held;
+  },
+}});
+const open = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+navigator.mediaDevices.getUserMedia = async options => {
+  const stream = await open(options);
+  window.track = stream.getAudioTracks()[0];
+  return stream;
+};
+"""
+
+
+@pytest.mark.asyncio
+async def test_an_interrupted_recording_is_kept(available_config):
+    from voice_note_intake.main import create_app
+
+    async with async_playwright() as playwright:
+        if not Path(playwright.chromium.executable_path).is_file():
+            pytest.skip("Playwright Chromium is not installed")
+        browser = await playwright.chromium.launch(
+            args=[
+                "--use-fake-device-for-media-stream",
+                "--use-fake-ui-for-media-stream",
+            ]
+        )
+        try:
+            remote = await fake_services()
+            async with TestServer(remote) as fake_server:
+                config = replace(
+                    available_config,
+                    asr_url=str(fake_server.make_url("/asr")),
+                    llm_url=str(fake_server.make_url("/llm")),
+                    ntfy_url=str(fake_server.make_url("/ntfy")),
+                )
+                async with TestServer(create_app(config)) as server:
+                    context = await browser.new_context()
+                    await context.add_init_script(PHONE)
+                    page = await context.new_page()
+                    home = str(server.make_url("/"))
+                    start = page.get_by_role("button", name="Start recording")
+                    stop = page.get_by_role("button", name="Stop recording")
+                    play = page.get_by_role("button", name="Play recording")
+                    stay_awake = page.get_by_role("button", name="keep the screen on")
+
+                    async def seconds_kept():
+                        return await page.evaluate("""async () => {
+                          const audio = document.querySelector('#recording-preview audio');
+                          const data = await (await fetch(audio.src)).arrayBuffer();
+                          return (await new AudioContext().decodeAudioData(data)).duration;
+                        }""")
+
+                    # The screen is held on for as long as the recording runs.
+                    await page.goto(home)
+                    await start.click()
+                    await stop.wait_for()
+                    assert await page.evaluate("lock.held") == 1
+                    assert await stay_awake.is_hidden()
+                    await stop.click()
+                    await play.wait_for()
+                    assert await page.evaluate("lock.held") == 0
+                    await page.get_by_role("button", name="Discard").click()
+
+                    # Refused, it offers a place to tap, which asks again.
+                    await page.evaluate("lock.refuse = true")
+                    await start.click()
+                    await stay_awake.click()
+                    assert await page.evaluate("lock.asked") == 3
+                    assert await stop.is_visible()
+                    await page.evaluate("lock.refuse = false")
+                    await stay_awake.click()
+                    await stay_awake.wait_for(state="hidden")
+                    assert await page.evaluate("lock.held") == 1
+
+                    # The phone takes the microphone, and the recorder never says it stopped.
+                    await page.wait_for_timeout(2600)
+                    await page.evaluate("""() => {
+                      MediaRecorder.prototype.stop = () => {};
+                      track.dispatchEvent(new Event('ended'));
+                    }""")
+                    await play.wait_for()
+                    await page.get_by_text("The recording was cut off at").wait_for()
+                    assert await seconds_kept() > 1.5
+
+                    # Not sent before the app was closed: offered again.
+                    await page.reload()
+                    await page.get_by_text("Your last recording wasn").wait_for()
+                    assert await seconds_kept() > 1.5
+                    await page.get_by_role("button", name="Discard").click()
+
+                    # Closed in the middle of a recording: the same, and it can be sent.
+                    await start.click()
+                    await page.wait_for_timeout(4600)
+                    await page.reload()
+                    await page.get_by_text("Your last recording wasn").wait_for()
+                    assert await seconds_kept() > 3
+                    async with page.expect_response("**/v1/voice-notes") as sent:
+                        await page.get_by_role("button", name="Send", exact=True).click()
+                    assert (await sent.value).status == 202
+                    await start.wait_for()
+                    await page.reload()
+                    await start.wait_for()
+                    await page.wait_for_timeout(300)
+                    assert await play.count() == 0
+
+                    # Hidden and muted, as when the screen locks: it stops there at once.
+                    await start.click()
+                    await stop.wait_for()
+                    await page.wait_for_timeout(1000)
+                    await page.evaluate("""() => {
+                      Object.defineProperty(document, 'hidden', { configurable: true, get: () => true });
+                      track.dispatchEvent(new Event('mute'));
+                    }""")
+                    await page.get_by_text("The recording was cut off at").wait_for()
+                    assert await play.is_visible()
+        finally:
+            await browser.close()

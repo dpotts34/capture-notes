@@ -1,15 +1,16 @@
 // The capture app: one page with four screens (capture, history, a note's timeline,
 // a proposal). The address decides which one is shown, so links and Back work.
 import {
-  addCapture, allCaptures, displayStatus, exportCapture, openOutbox, pump, retryCapture,
+  addCapture, allCaptures, displayStatus, exportCapture, forgetRecording, keepPiece, keptRecording, openOutbox, pump,
+  retryCapture,
 } from "./outbox.js";
 import {
   approvedText, canDecide, captureText, entryGroup, entryState, entryTitle, entryUrl, fetchProposal, fetchProposals,
   historyEntries, kindName, layoutText, noteLink, noteName, resultName, sessionLink, splitQuestions, urlFor,
 } from "./proposals.js";
 import {
-  clock, composer, dayOf, drawWave, el, icon, isPlaying, isRecording, player, record, releasePlayers,
-  showMessage, stopRecording, timeOf, toast, when,
+  clock, composer, dayOf, drawWave, el, icon, isPlaying, isRecording, keepAwake, player, record, releasePlayers,
+  showMessage, shrink, stopRecording, timeOf, toast, when,
 } from "./ui.js";
 
 const PUMP_MS = 1500;
@@ -148,6 +149,7 @@ function drawSlab(mode) {
   $("#record-others").hidden = mode !== "ready";
   $("#record-wave").hidden = mode !== "recording";
   $("#tabs").hidden = mode === "recording";
+  if (mode !== "recording") $("#stay-awake").hidden = true;
   $("#latest-capture").classList.toggle("covered", mode !== "ready");
   slab.setAttribute("aria-label", mode === "recording" ? "Stop recording" : "Start recording");
   $("#record-title").classList.toggle("digits", mode === "recording");
@@ -160,24 +162,31 @@ function drawSlab(mode) {
   }
 }
 
+function reviewRecording(result) {
+  voice = result;
+  $("#recording-preview").replaceChildren(
+    el("p", { class: "slab-title digits" }, clock(result.seconds)),
+    player({ ...result, label: "recording" }),
+  );
+  drawSlab("review");
+}
+
 async function toggleRecording() {
   if (isRecording()) return stopRecording();
   showMessage("#capture-message", "");
   try {
     const result = await record({
-      onStart: () => drawSlab("recording"),
+      onStart: () => { forgetRecording(); drawSlab("recording"); },
+      onPiece: keepPiece,
+      onAwake: held => { $("#stay-awake").hidden = held; },
       onTick: (seconds, levels) => {
         $("#record-title").textContent = clock(seconds);
         drawWave($("#record-wave"), levels.slice(-40));
       },
     });
     if (!result.blob.size) throw new Error("Nothing was recorded. Try again.");
-    voice = result;
-    $("#recording-preview").replaceChildren(
-      el("p", { class: "slab-title digits" }, clock(result.seconds)),
-      player({ ...result, label: "recording" }),
-    );
-    drawSlab("review");
+    reviewRecording(result);
+    if (result.cutOff) showMessage("#capture-message", `The recording was cut off at ${clock(result.seconds)}. Everything before that is here.`);
     $("#send-recording").focus();
   } catch (error) {
     drawSlab("ready");
@@ -189,6 +198,8 @@ function discardRecording() {
   releasePlayers($("#recording-preview"));
   $("#recording-preview").replaceChildren();
   voice = null;
+  forgetRecording();
+  showMessage("#capture-message", "");
   drawSlab("ready");
 }
 
@@ -1014,6 +1025,7 @@ async function start() {
   followKeyboard();
 
   $("#record-slab").addEventListener("click", toggleRecording);
+  $("#stay-awake").addEventListener("click", keepAwake);
   $("#discard-recording").addEventListener("click", discardRecording);
   $("#send-recording").addEventListener("click", sendVoice);
   $("#send-capture").addEventListener("click", sendTyped);
@@ -1056,6 +1068,11 @@ async function start() {
     // The shell and default retention remain usable offline.
   }
   state.captures = await allCaptures();
+  const kept = await keptRecording();
+  if (kept && !isRecording() && !voice) {
+    reviewRecording({ ...kept, levels: shrink(kept.levels) });
+    showMessage("#capture-message", "Your last recording wasn’t sent. Listen back, then send or discard it.");
+  }
   showScreen({ focus: false });
   await openRecordedPushTarget();
   if ("serviceWorker" in navigator) navigator.serviceWorker.register("/service-worker.js", { scope: "/" }).catch(() => {});

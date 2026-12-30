@@ -77,7 +77,7 @@ export const when = value => (value ? `${dayOf(value)}, ${timeOf(value)}` : "");
 const BAR_MS = 90;
 const KEPT_BARS = 48;
 
-function shrink(levels) {
+export function shrink(levels) {
   if (levels.length <= KEPT_BARS) return levels;
   return Array.from({ length: KEPT_BARS }, (_, index) => {
     const from = Math.floor((index * levels.length) / KEPT_BARS);
@@ -124,51 +124,121 @@ function levelMeter(stream) {
 let current = null;
 export const isRecording = () => current !== null;
 export const stopRecording = () => current?.stop();
+// Ask again to hold the screen on. A refusal reaches onAwake(false).
+export const keepAwake = () => current?.keepAwake?.();
 
-// Records until stop(). onTick(seconds, levels) runs while it does. Resolves to
-// { blob, seconds, levels }, with an empty blob when nothing was heard.
-export async function record({ onTick, onStart }) {
+const PIECE_MS = 2000;
+const STOP_GRACE_MS = 2000;
+
+// Records until stop(). onTick(seconds, levels) runs while it does, onPiece gets
+// each couple of seconds of audio as it is recorded, and onAwake says whether the
+// screen is being held on. Resolves to { blob, seconds, levels, cutOff }, with an
+// empty blob when nothing was heard. cutOff means it ended before stop(): phones
+// take the microphone away when the screen locks or another app opens.
+export async function record({ onTick, onStart, onPiece, onAwake }) {
   if (!recordingSupported()) throw new Error("Audio recording is not available in this browser.");
   // Claimed before the permission prompt, so a second tap cannot start another one.
   current = { stop() {} };
   let stream;
+  let lock = null;
+  let asking = false;
+  let over = false;
+  const holdScreen = async () => {
+    if (lock || asking || over) return;
+    asking = true;
+    try {
+      const held = await navigator.wakeLock.request("screen");
+      if (over) return void held.release();
+      lock = held;
+      held.addEventListener("release", () => {
+        lock = null;
+        if (!over) onAwake?.(false);
+      });
+      onAwake?.(true);
+    } catch (_error) {
+      if (!over) onAwake?.(false); // Not supported, or refused to save power.
+    } finally {
+      asking = false;
+    }
+  };
+  const letGo = () => {
+    over = true;
+    lock?.release().catch(() => {});
+    stream?.getTracks().forEach(track => track.stop());
+    current = null;
+  };
   try {
+    holdScreen(); // Before anything is awaited: some browsers only allow it during a tap.
     stream = await navigator.mediaDevices.getUserMedia({ audio: true });
     const mimeType = ["audio/mp4", "audio/webm"].find(type => MediaRecorder.isTypeSupported(type));
     const recorder = new MediaRecorder(stream, mimeType ? { mimeType } : undefined);
+    const track = stream.getAudioTracks()[0];
     const chunks = [];
     const levels = [];
     const meter = levelMeter(stream);
-    const startedAt = performance.now();
-    const elapsed = () => (performance.now() - startedAt) / 1000;
+    let sent = 0;
+    let asked = false;
+    let heard = 0;
+    let tickedAt = performance.now();
     recorder.addEventListener("dataavailable", event => {
-      if (event.data.size) chunks.push(event.data);
+      if (!event.data.size || over) return;
+      onPiece?.({ index: chunks.length, blob: event.data, seconds: heard / 1000, levels: levels.slice(sent) });
+      chunks.push(event.data);
+      sent = levels.length;
     });
-    const finished = new Promise(resolve => {
-      recorder.addEventListener("stop", () => {
-        clearInterval(ticker);
-        meter.close();
-        stream.getTracks().forEach(track => track.stop());
-        current = null;
-        const type = recorder.mimeType || chunks[0]?.type || "audio/mp4";
-        resolve({
-          blob: new Blob(chunks, { type: type.startsWith("audio/") ? type : "audio/mp4" }),
-          seconds: Math.max(1, Math.round(elapsed())),
-          levels: shrink(levels),
-        });
+    const end = () => {
+      if (recorder.state !== "inactive") recorder.stop();
+      // A recorder that lost its microphone may never report that it stopped.
+      setTimeout(finish, STOP_GRACE_MS);
+    };
+    const onMute = () => {
+      if (document.hidden) end();
+      else setTimeout(() => { if (track.muted) end(); }, 1000);
+    };
+    const onVisibility = () => {
+      if (document.hidden) {
+        if (recorder.state === "recording") recorder.requestData();
+      } else {
+        holdScreen();
+        if (track.readyState === "ended") end();
+        else if (track.muted) onMute();
+      }
+    };
+    let resolveFinished;
+    const finished = new Promise(resolve => { resolveFinished = resolve; });
+    function finish() {
+      if (over) return;
+      clearInterval(ticker);
+      document.removeEventListener("visibilitychange", onVisibility);
+      meter.close();
+      letGo();
+      const type = recorder.mimeType || chunks[0]?.type || "audio/mp4";
+      resolveFinished({
+        blob: new Blob(chunks, { type: type.startsWith("audio/") ? type : "audio/mp4" }),
+        seconds: Math.max(1, Math.round(heard / 1000)),
+        levels: shrink(levels),
+        cutOff: !asked,
       });
-    });
+    }
+    recorder.addEventListener("stop", finish);
+    recorder.addEventListener("error", end);
+    track.addEventListener("ended", end);
+    track.addEventListener("mute", onMute);
+    document.addEventListener("visibilitychange", onVisibility);
+    current = { stop: () => { asked = true; end(); }, keepAwake: holdScreen };
+    recorder.start(PIECE_MS);
     const ticker = setInterval(() => {
+      // Time the phone spent asleep was not recorded, so a long gap hardly counts.
+      const now = performance.now();
+      heard += Math.min(now - tickedAt, 1000);
+      tickedAt = now;
       levels.push(meter.read());
-      onTick?.(elapsed(), levels);
+      onTick?.(heard / 1000, levels);
     }, BAR_MS);
-    current = { stop: () => recorder.state !== "inactive" && recorder.stop() };
-    recorder.start();
     onStart?.();
     return await finished;
   } catch (_error) {
-    stream?.getTracks().forEach(track => track.stop());
-    current = null;
+    letGo();
     throw new Error("Could not access the microphone. Check microphone permission and try again.");
   }
 }
@@ -282,6 +352,7 @@ export function composer({ label, onChange = () => {} }) {
       });
       setRecording(result.blob.size ? result : null);
       if (!result.blob.size) showMessage(message, "Nothing was recorded.", true);
+      else if (result.cutOff) showMessage(message, `The recording was cut off at ${clock(result.seconds)}. Everything before that is here.`);
     } catch (error) {
       show(typed);
       showMessage(message, error.message, true);
