@@ -129,11 +129,13 @@ export const keepAwake = () => current?.keepAwake?.();
 
 const PIECE_MS = 2000;
 const STOP_GRACE_MS = 2000;
+// Cut off early, a recording can be only the start of a file, with no sound in it yet.
+export const hasSound = pieces => pieces.reduce((total, piece) => total + piece.size, 0) > 1024;
 
 // Records until stop(). onTick(seconds, levels) runs while it does, onPiece gets
 // each couple of seconds of audio as it is recorded, and onAwake says whether the
-// screen is being held on. Resolves to { blob, seconds, levels, cutOff }, with an
-// empty blob when nothing was heard. cutOff means it ended before stop(): phones
+// screen is being held on. Resolves to { blob, seconds, levels, bars, cutOff }, with an
+// empty blob when nothing was heard; levels are the bars reduced to a small picture. cutOff means it ended before stop(): phones
 // take the microphone away when the screen locks or another app opens.
 export async function record({ onTick, onStart, onPiece, onAwake }) {
   if (!recordingSupported()) throw new Error("Audio recording is not available in this browser.");
@@ -214,9 +216,10 @@ export async function record({ onTick, onStart, onPiece, onAwake }) {
       letGo();
       const type = recorder.mimeType || chunks[0]?.type || "audio/mp4";
       resolveFinished({
-        blob: new Blob(chunks, { type: type.startsWith("audio/") ? type : "audio/mp4" }),
+        blob: new Blob(asked || hasSound(chunks) ? chunks : [], { type: type.startsWith("audio/") ? type : "audio/mp4" }),
         seconds: Math.max(1, Math.round(heard / 1000)),
         levels: shrink(levels),
+        bars: levels,
         cutOff: !asked,
       });
     }
@@ -241,6 +244,47 @@ export async function record({ onTick, onStart, onPiece, onAwake }) {
     letGo();
     throw new Error("Could not access the microphone. Check microphone permission and try again.");
   }
+}
+
+const JOINED_RATE = 16000; // What speech recognition listens at.
+const JOINED_MAX_SECONDS = 1600; // About 50 MB, the usual upload limit.
+
+// One recording from two. Two files cannot be put end to end, so both are decoded
+// and written as one WAV. Throws rather than return less than was recorded.
+export async function joinRecordings(...parts) {
+  if (parts.reduce((total, part) => total + part.seconds, 0) > JOINED_MAX_SECONDS) throw new Error("Too long to join");
+  const context = new OfflineAudioContext(1, 1, JOINED_RATE);
+  const decoded = [];
+  for (const { blob, seconds } of parts) {
+    const audio = await context.decodeAudioData(await blob.arrayBuffer());
+    // A cut-off recording can lack its last piece, but not more than that.
+    if (audio.duration < seconds * 0.9 - 3) throw new Error("Only partly readable");
+    decoded.push(audio.getChannelData(0));
+  }
+  const length = decoded.reduce((total, samples) => total + samples.length, 0);
+  const view = new DataView(new ArrayBuffer(44 + length * 2));
+  const word = (at, text) => [...text].forEach((letter, index) => view.setUint8(at + index, letter.charCodeAt(0)));
+  word(0, "RIFF");
+  view.setUint32(4, 36 + length * 2, true);
+  word(8, "WAVEfmt ");
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true); // PCM
+  view.setUint16(22, 1, true); // one channel
+  view.setUint32(24, JOINED_RATE, true);
+  view.setUint32(28, JOINED_RATE * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  word(36, "data");
+  view.setUint32(40, length * 2, true);
+  let at = 44;
+  for (const samples of decoded) {
+    for (const sample of samples) {
+      view.setInt16(at, Math.max(-1, Math.min(1, sample)) * 32767, true);
+      at += 2;
+    }
+  }
+  const bars = parts.flatMap(part => part.bars);
+  return { blob: new Blob([view], { type: "audio/wav" }), seconds: Math.max(1, Math.floor(length / JOINED_RATE)), bars, levels: shrink(bars) };
 }
 
 // ---- Playback

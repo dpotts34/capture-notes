@@ -1,6 +1,8 @@
 // Captures on this device: saved first, sent when the intake is reachable, then
 // followed until they finish. Everything lives in IndexedDB.
 
+import { hasSound } from "./ui.js";
+
 const DATABASE = "capture-outbox";
 const STORE = "captures";
 
@@ -70,25 +72,40 @@ function recordingPieces(mode, work) {
     transaction.onabort = () => reject(transaction.error);
   }));
 }
-// Failing to keep a piece must not disturb the recording itself.
-export const keepPiece = piece => recordingPieces("readwrite", pieces => pieces.put(piece)).catch(() => {});
-export const forgetRecording = () => recordingPieces("readwrite", pieces => pieces.clear()).catch(() => {});
+// A recording that is continued has a second part, whose pieces are numbered from here.
+const PART = 1_000_000;
 
-export async function keptRecording() {
+// Failing to keep a piece must not disturb the recording itself.
+export const startPart = part => recordingPieces("readwrite", pieces => pieces.delete(IDBKeyRange.lowerBound(part * PART))).catch(() => {});
+export const keepPiece = (part, piece) =>
+  recordingPieces("readwrite", pieces => pieces.put({ ...piece, index: part * PART + piece.index })).catch(() => {});
+export const forgetRecording = () => startPart(0);
+// The recording as it is now, in place of the pieces it came from.
+export const keepRecording = ({ blob, seconds, bars }) => recordingPieces("readwrite", pieces => {
+  pieces.clear();
+  return pieces.put({ index: 0, blob, seconds, levels: bars });
+}).catch(() => {});
+
+// What was recorded but neither sent nor discarded: its one or two parts.
+export async function keptRecordings() {
   const stored = await recordingPieces("readonly", pieces => pieces.getAll()).catch(() => []);
-  // Audio after a missing piece cannot be played, so stop at the first gap.
-  const gap = stored.findIndex((piece, index) => piece.index !== index);
-  const pieces = gap < 0 ? stored : stored.slice(0, gap);
-  if (!pieces.length) return null;
-  const { type } = pieces[0].blob;
-  return {
-    blob: new Blob(pieces.map(piece => piece.blob), { type: type.startsWith("audio/") ? type : "audio/mp4" }),
-    seconds: Math.max(1, Math.round(pieces.at(-1).seconds)),
-    levels: pieces.flatMap(piece => piece.levels),
-  };
+  return [0, 1].flatMap(part => {
+    const all = stored.filter(piece => Math.floor(piece.index / PART) === part);
+    // Audio after a missing piece cannot be played, so stop at the first gap.
+    const gap = all.findIndex((piece, index) => piece.index !== part * PART + index);
+    const pieces = gap < 0 ? all : all.slice(0, gap);
+    if (!hasSound(pieces.map(piece => piece.blob))) return [];
+    const { type } = pieces[0].blob;
+    return [{
+      blob: new Blob(pieces.map(piece => piece.blob), { type: type.startsWith("audio/") ? type : "audio/mp4" }),
+      seconds: Math.max(1, Math.round(pieces.at(-1).seconds)),
+      bars: pieces.flatMap(piece => piece.levels),
+    }];
+  });
 }
 
-export const audioName = (blob, name) => `${name}.${blob.type.includes("mp4") ? "mp4" : "webm"}`;
+const EXTENSIONS = ["mp4", "wav"];
+export const audioName = (blob, name) => `${name}.${EXTENSIONS.find(ending => blob.type.includes(ending)) || "webm"}`;
 
 function finishedAt(capture) {
   if (capture.completedAt) return new Date(capture.completedAt).getTime();

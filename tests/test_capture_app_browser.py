@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -1002,12 +1003,32 @@ async def test_an_interrupted_recording_is_kept(available_config):
                           return (await new AudioContext().decodeAudioData(data)).duration;
                         }""")
 
+                    async def saved(part, size):
+                        """Wait until this much of a part is on the device."""
+                        async with asyncio.timeout(20):
+                            while (
+                                await page.evaluate("""part => new Promise(done => {
+                                  const open = indexedDB.open('capture-recording', 1);
+                                  open.onsuccess = () => {
+                                    const all = open.result.transaction('pieces').objectStore('pieces').getAll();
+                                    all.onsuccess = () => {
+                                      open.result.close();
+                                      const pieces = all.result.filter(piece => Math.floor(piece.index / 1e6) === part);
+                                      done(pieces.reduce((sum, piece) => sum + piece.blob.size, 0));
+                                    };
+                                  };
+                                })""", part)
+                                < size
+                            ):
+                                await page.wait_for_timeout(200)
+
                     # The screen is held on for as long as the recording runs.
                     await page.goto(home)
                     await start.click()
                     await stop.wait_for()
                     assert await page.evaluate("lock.held") == 1
                     assert await stay_awake.is_hidden()
+                    await page.wait_for_timeout(500)
                     await stop.click()
                     await play.wait_for()
                     assert await page.evaluate("lock.held") == 0
@@ -1042,7 +1063,8 @@ async def test_an_interrupted_recording_is_kept(available_config):
 
                     # Closed in the middle of a recording: the same, and it can be sent.
                     await start.click()
-                    await page.wait_for_timeout(4600)
+                    await page.wait_for_timeout(1000)
+                    await saved(0, 40_000)
                     await page.reload()
                     await page.get_by_text("Your last recording wasn").wait_for()
                     assert await seconds_kept() > 3
@@ -1054,6 +1076,64 @@ async def test_an_interrupted_recording_is_kept(available_config):
                     await start.wait_for()
                     await page.wait_for_timeout(300)
                     assert await play.count() == 0
+
+                    # Continued: both parts become one recording, and the time carries on.
+                    await start.click()
+                    await page.wait_for_timeout(2600)
+                    await page.evaluate("track.dispatchEvent(new Event('ended'))")
+                    await play.wait_for()
+                    first = await seconds_kept()
+                    more = page.get_by_role("button", name="Continue", exact=True)
+                    await more.click()
+                    await stop.wait_for()
+                    assert await page.locator("#record-title").inner_text() != "0:00"
+                    await page.wait_for_timeout(2600)
+                    await stop.click()
+                    await play.wait_for()
+                    joined = await seconds_kept()
+                    assert joined > first + 1.5
+
+                    # Closed while continuing: both parts are still there.
+                    await more.click()
+                    await page.wait_for_timeout(1000)
+                    await saved(1, 40_000)
+                    await page.reload()
+                    await play.wait_for()
+                    assert await seconds_kept() > joined + 1.5
+                    async with page.expect_request("**/v1/voice-notes") as sent_audio:
+                        await page.get_by_role("button", name="Send", exact=True).click()
+                    assert (await (await sent_audio.value).response()).status == 202
+                    await start.wait_for()
+
+                    # Parts the browser cannot join become two notes in one thread.
+                    accepted = []
+
+                    async def keep(response):
+                        if response.url.endswith("/v1/voice-notes"):
+                            accepted.append(await response.json())
+
+                    page.on("response", keep)
+                    await start.click()
+                    await page.wait_for_timeout(1000)
+                    await stop.click()
+                    await play.wait_for()
+                    await page.evaluate(
+                        """() => {
+                          BaseAudioContext.prototype.decodeAudioData = async () => { throw new Error('no'); };
+                        }"""
+                    )
+                    await more.click()
+                    await stop.wait_for()
+                    await page.wait_for_timeout(1000)
+                    await stop.click()
+                    await page.get_by_text("could not be joined").wait_for()
+                    await page.get_by_role("button", name="Send", exact=True).click()
+                    await start.wait_for()
+                    async with asyncio.timeout(10):
+                        while len(accepted) < 2:
+                            await asyncio.sleep(0.1)
+                    assert len({job["request_id"] for job in accepted}) == 2
+                    assert len({job["thread_id"] for job in accepted}) == 1
 
                     # Hidden and muted, as when the screen locks: it stops there at once.
                     await start.click()

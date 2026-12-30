@@ -1,15 +1,15 @@
 // The capture app: one page with four screens (capture, history, a note's timeline,
 // a proposal). The address decides which one is shown, so links and Back work.
 import {
-  addCapture, allCaptures, displayStatus, exportCapture, forgetRecording, keepPiece, keptRecording, openOutbox, pump,
-  retryCapture,
+  addCapture, allCaptures, displayStatus, exportCapture, forgetRecording, keepPiece, keepRecording, keptRecordings, openOutbox,
+  pump, retryCapture, startPart,
 } from "./outbox.js";
 import {
   approvedText, canDecide, captureText, entryGroup, entryState, entryTitle, entryUrl, fetchProposal, fetchProposals,
   historyEntries, kindName, layoutText, noteLink, noteName, resultName, sessionLink, splitQuestions, urlFor,
 } from "./proposals.js";
 import {
-  clock, composer, dayOf, drawWave, el, icon, isPlaying, isRecording, keepAwake, player, record, releasePlayers,
+  clock, composer, dayOf, drawWave, el, icon, isPlaying, isRecording, joinRecordings, keepAwake, player, record, releasePlayers,
   showMessage, shrink, stopRecording, timeOf, toast, when,
 } from "./ui.js";
 
@@ -163,34 +163,69 @@ function drawSlab(mode) {
 }
 
 function reviewRecording(result) {
-  voice = result;
+  voice = { ...result, levels: shrink(result.bars) };
+  releasePlayers($("#recording-preview"));
   $("#recording-preview").replaceChildren(
-    el("p", { class: "slab-title digits" }, clock(result.seconds)),
-    player({ ...result, label: "recording" }),
+    el("p", { class: "slab-title digits" }, clock(voice.seconds)),
+    player({ ...voice, label: "recording" }),
   );
   drawSlab("review");
 }
 
-async function toggleRecording() {
-  if (isRecording()) return stopRecording();
-  showMessage("#capture-message", "");
+// One recording from the part before and the part after an interruption. When the
+// browser cannot join them, the first goes ahead as a note of its own in the same thread.
+async function joinParts(earlier, later) {
+  let result;
   try {
-    const result = await record({
-      onStart: () => { forgetRecording(); drawSlab("recording"); },
-      onPiece: keepPiece,
+    result = { ...await joinRecordings(earlier, later), threadId: earlier.threadId };
+  } catch (_error) {
+    const chosen = $("#record-thread-choice").value;
+    const threadId = earlier.threadId || (chosen === "new" ? crypto.randomUUID() : chosen);
+    const { blob, seconds, bars } = earlier;
+    state.latest = await addCapture({ form: "voice", audioBlob: blob, seconds, levels: shrink(bars), previewText: "Voice note", threadId });
+    result = { ...later, threadId, apart: true };
+  }
+  await keepRecording(result);
+  return result;
+}
+const APART = "The two parts could not be joined, so the first was sent as its own note. This is the rest.";
+
+// With an earlier recording, what is said now is added to its end.
+async function startRecording(earlier = null) {
+  showMessage("#capture-message", "");
+  for (const audio of $("#recording-preview").querySelectorAll("audio")) audio.pause();
+  const part = earlier ? 1 : 0;
+  const slab = $("#record-slab");
+  try {
+    let result = await record({
+      onStart: () => {
+        startPart(part);
+        drawSlab("recording");
+        $("#record-title").textContent = clock(earlier?.seconds || 0);
+      },
+      onPiece: piece => keepPiece(part, piece),
       onAwake: held => { $("#stay-awake").hidden = held; },
       onTick: (seconds, levels) => {
-        $("#record-title").textContent = clock(seconds);
+        $("#record-title").textContent = clock((earlier?.seconds || 0) + seconds);
         drawWave($("#record-wave"), levels.slice(-40));
       },
     });
-    if (!result.blob.size) throw new Error("Nothing was recorded. Try again.");
+    if (!result.blob.size) throw new Error(earlier ? "Nothing more was recorded." : "Nothing was recorded. Try again.");
+    const { cutOff } = result;
+    if (earlier) {
+      slab.disabled = true;
+      $("#record-hint").textContent = "Joining";
+      result = await joinParts(earlier, result);
+    }
     reviewRecording(result);
-    if (result.cutOff) showMessage("#capture-message", `The recording was cut off at ${clock(result.seconds)}. Everything before that is here.`);
+    if (result.apart) showMessage("#capture-message", APART);
+    else if (cutOff) showMessage("#capture-message", `The recording was cut off at ${clock(result.seconds)}. Everything before that is here. Continue, or send it.`);
     $("#send-recording").focus();
   } catch (error) {
-    drawSlab("ready");
+    drawSlab(earlier ? "review" : "ready");
     showMessage("#capture-message", error.message, true);
+  } finally {
+    slab.disabled = false;
   }
 }
 
@@ -207,7 +242,7 @@ async function store(capture, button) {
   const thread = activePanel().querySelector("[data-thread-choice]");
   button.disabled = true;
   try {
-    state.latest = await addCapture({ ...capture, threadId: thread.value === "new" ? null : thread.value });
+    state.latest = await addCapture({ ...capture, threadId: thread.value === "new" ? capture.threadId : thread.value });
   } catch (_error) {
     button.disabled = false;
     showMessage("#capture-message", "Could not save this on the device. Please try again.", true);
@@ -230,8 +265,8 @@ async function sendTyped() {
 
 async function sendVoice() {
   if (!voice) return;
-  const { blob, seconds, levels } = voice;
-  if (await store({ form: "voice", audioBlob: blob, seconds, levels, previewText: "Voice note" }, $("#send-recording"))) discardRecording();
+  const { blob, seconds, levels, threadId } = voice;
+  if (await store({ form: "voice", audioBlob: blob, seconds, levels, threadId, previewText: "Voice note" }, $("#send-recording"))) discardRecording();
 }
 
 let forwardComment;
@@ -1024,7 +1059,8 @@ async function start() {
   drawSlab("ready");
   followKeyboard();
 
-  $("#record-slab").addEventListener("click", toggleRecording);
+  $("#record-slab").addEventListener("click", () => (isRecording() ? stopRecording() : startRecording()));
+  $("#continue-recording").addEventListener("click", () => { if (!isRecording()) startRecording(voice); });
   $("#stay-awake").addEventListener("click", keepAwake);
   $("#discard-recording").addEventListener("click", discardRecording);
   $("#send-recording").addEventListener("click", sendVoice);
@@ -1068,10 +1104,11 @@ async function start() {
     // The shell and default retention remain usable offline.
   }
   state.captures = await allCaptures();
-  const kept = await keptRecording();
-  if (kept && !isRecording() && !voice) {
-    reviewRecording({ ...kept, levels: shrink(kept.levels) });
-    showMessage("#capture-message", "Your last recording wasn’t sent. Listen back, then send or discard it.");
+  const kept = await keptRecordings();
+  if (kept.length && !isRecording()) {
+    const result = kept.length > 1 ? await joinParts(...kept) : kept[0];
+    reviewRecording(result);
+    showMessage("#capture-message", result.apart ? APART : "Your last recording wasn’t sent. Continue it, send it or discard it.");
   }
   showScreen({ focus: false });
   await openRecordedPushTarget();
