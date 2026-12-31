@@ -1184,6 +1184,10 @@ async function start() {
   $("#forwarded-text").addEventListener("input", readyButtons);
   $("#clear-search").append(icon("close"));
   $("#history-search").addEventListener("input", event => search(event.target.value));
+  // Results appear while typing, so the keyboard's search key only has to put the keyboard away.
+  $("#history-search").addEventListener("keydown", event => {
+    if (event.key === "Enter" && !event.isComposing) event.target.blur();
+  });
   $("#clear-search").addEventListener("click", () => {
     $("#history-search").value = "";
     search("");

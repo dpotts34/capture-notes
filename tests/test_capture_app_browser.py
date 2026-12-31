@@ -1312,6 +1312,12 @@ async def test_history_can_be_searched_and_captures_deleted(available_config):
                     await row(page, "Water the barrel").wait_for()
                     assert await rows.count() == 2
                     assert not await page.locator("#history-tabs").is_visible()
+                    # The keyboard's search key puts it away and keeps the results.
+                    await field.press("Enter")
+                    assert not await field.evaluate(
+                        "field => field === document.activeElement"
+                    )
+                    assert await rows.count() == 2
                     await field.fill("barrel pears")
                     await page.get_by_text("Nothing found for “barrel pears”.").wait_for()
                     await field.fill("rain barrel")
