@@ -700,6 +700,14 @@ class JobStore:
             rows = db.execute("SELECT * FROM jobs ORDER BY created_at").fetchall()
         return [self._row(row) for row in rows]
 
+    def recent_jobs(self, limit: int) -> list[Job]:
+        with closing(self._connect()) as db, db:
+            rows = db.execute(
+                "SELECT * FROM jobs ORDER BY created_at DESC, request_id DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return [self._row(row) for row in rows]
+
     def recent_threads(self, limit: int) -> list[dict[str, Any]]:
         with closing(self._connect()) as db, db:
             rows = db.execute(
@@ -1399,7 +1407,9 @@ class JobStore:
             ).fetchone()
             # A failed run stays with the owner until it is retried or skipped.
             allowed_statuses = (
-                {"pending", "expired"} if status == "approved" else {"pending", "failed"}
+                {"pending", "expired"}
+                if status == "approved"
+                else {"pending", "failed"}
             )
             if row is None or row["status"] not in allowed_statuses:
                 db.rollback()

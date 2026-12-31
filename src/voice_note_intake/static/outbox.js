@@ -222,10 +222,25 @@ export async function addCapture(capture) {
   return requestId;
 }
 
+// The latest captures the server has, whichever device or shortcut sent them. These are
+// only listed, with the start of their text; opening one reads the rest.
+export async function fetchSent(retentionDays) {
+  const response = await fetch("/v1/jobs?limit=200", { cache: "no-store" });
+  if (!response.ok) throw new Error("Could not load captures.");
+  const cutoff = Date.now() - retentionDays * 24 * 60 * 60 * 1000;
+  return (await response.json()).jobs.map(job => ({
+    requestId: job.request_id, form: job.form, status: job.status, notePath: job.note_path, noteSaved: Boolean(job.note_path),
+    previewText: job.preview, createdAt: job.created_at, updatedAt: job.updated_at, received: true, elsewhere: true,
+    // An old failure is history, not something waiting for the owner.
+    old: new Date(job.updated_at).getTime() < cutoff,
+  }));
+}
+
 export async function retryCapture(capture) {
   const response = await fetch(`/v1/jobs/${encodeURIComponent(capture.requestId)}/retry`, { method: "POST" });
   // 409: it is no longer failed, so just catch up with it.
   if (!response.ok && response.status !== 409) throw new Error("The intake did not accept the retry");
+  if (capture.elsewhere) return;
   // Let a refresh that read the old state finish first, or it would save it back.
   await settled();
   const { noteSaved, ...rest } = capture;

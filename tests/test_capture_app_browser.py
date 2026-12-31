@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+import uuid
 from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
 import pytest
-from aiohttp import web
+from aiohttp import ClientSession, FormData, web
 from aiohttp.test_utils import TestServer
 
 playwright_api = pytest.importorskip("playwright.async_api")
@@ -751,7 +753,11 @@ async def test_revise_asks_what_to_change_in_place(available_config, monkeypatch
                     other = await (await browser.new_context()).new_page()
                     await other.goto(str(server.make_url("/proposals")))
                     await row(other, "Plan").get_by_role("link").click()
-                    await other.get_by_text("Think about a plan.").wait_for()
+                    await (
+                        other.locator("#note-steps")
+                        .get_by_text("Think about a plan.")
+                        .wait_for()
+                    )
         finally:
             await browser.close()
 
@@ -1145,5 +1151,104 @@ async def test_an_interrupted_recording_is_kept(available_config):
                     }""")
                     await page.get_by_text("The recording was cut off at").wait_for()
                     assert await play.is_visible()
+        finally:
+            await browser.close()
+
+
+@pytest.mark.asyncio
+async def test_history_lists_captures_sent_without_the_app(available_config):
+    from voice_note_intake.api import STORE_KEY
+    from voice_note_intake.main import create_app
+    from voice_note_intake.store import Job
+
+    async with async_playwright() as playwright:
+        if not Path(playwright.chromium.executable_path).is_file():
+            pytest.skip("Playwright Chromium is not installed")
+        browser = await playwright.chromium.launch()
+        try:
+            remote = await fake_services()
+            async with TestServer(remote) as fake_server:
+                app = create_app(
+                    replace(
+                        available_config,
+                        max_retries=1,
+                        asr_url=str(fake_server.make_url("/asr")),
+                        llm_url=str(fake_server.make_url("/llm")),
+                        ntfy_url=str(fake_server.make_url("/ntfy")),
+                    )
+                )
+                async with TestServer(app) as server:
+
+                    def failed(text, days_ago):
+                        at = datetime.now(timezone.utc) - timedelta(days=days_ago)
+                        request_id = str(uuid.uuid4())
+                        app[STORE_KEY].create_or_get(
+                            Job(
+                                request_id=request_id,
+                                thread_id=request_id,
+                                sha256="a" * 64,
+                                original_filename="typed-note",
+                                stored_filename="",
+                                content_type="text/plain",
+                                byte_count=len(text),
+                                spool_path="",
+                                form="typed",
+                                text=text,
+                                status="failed",
+                                notification_event_id="already-sent",
+                                created_at=at.isoformat(),
+                                updated_at=at.isoformat(),
+                            )
+                        )
+
+                    failed("Failed long ago.", 60)
+                    long_text = "Failed last week. " + "More words. " * 40 + "The end."
+                    failed(long_text, 7)
+                    # What an iPhone Shortcut sends: a file, and no Origin header.
+                    request_id = str(uuid.uuid4())
+                    form = FormData()
+                    form.add_field("request_id", request_id)
+                    form.add_field("thread_id", request_id)
+                    form.add_field(
+                        "audio", b"sound", filename="Memo.m4a", content_type="audio/x-m4a"
+                    )
+                    async with ClientSession() as session:
+                        url = server.make_url("/v1/voice-notes")
+                        async with session.post(url, data=form) as response:
+                            assert response.status == 202
+
+                    page = await browser.new_page()
+                    await page.goto(str(server.make_url("/")))
+                    # Only the recent failure asks for attention.
+                    await page.get_by_label("1 need you").wait_for()
+                    await show_all(page)
+                    assert await page.locator("#history-list li").count() == 3
+                    old = row(page, "Failed long ago.")
+                    await old.get_by_text("Failed", exact=True).wait_for()
+                    spoken = row(page, "Heard, then cleaned up.")
+                    await spoken.get_by_text("Note written").wait_for(timeout=20000)
+                    await spoken.get_by_role("link").click()
+                    steps = page.locator("#note-steps")
+                    await steps.get_by_text("You said").wait_for()
+                    await steps.get_by_text("Typed browser capture").wait_for()
+                    assert await steps.locator("audio").count() == 0
+
+                    # A listed failure opens in full and can be retried from here.
+                    await page.locator("[data-nav=history]").click()
+                    await row(page, "Failed last week.").get_by_role("link").click()
+                    await steps.get_by_text("The end.").wait_for()
+                    await page.get_by_role("button", name="Retry").click()
+                    await steps.get_by_text("Note written").wait_for(timeout=20000)
+                    await page.get_by_label("1 need you").wait_for(state="hidden")
+                    # Nothing was copied onto this device.
+                    assert await page.evaluate(WITH_STORE, "store.count()") == 0
+
+                    # Offline, the list stays and says it may be out of date.
+                    await page.locator("[data-nav=history]").click()
+                    await page.route("**/v1/**", lambda route: route.abort())
+                    await page.get_by_text("Could not reach the server").wait_for(
+                        timeout=10000
+                    )
+                    assert await page.locator("#history-list li").count() == 3
         finally:
             await browser.close()

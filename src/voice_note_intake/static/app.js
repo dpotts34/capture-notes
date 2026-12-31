@@ -1,7 +1,7 @@
 // The capture app: one page with four screens (capture, history, a note's timeline,
 // a proposal). The address decides which one is shown, so links and Back work.
 import {
-  addCapture, allCaptures, displayStatus, exportCapture, forgetRecording, keepPiece, keepRecording, keptRecordings, openOutbox,
+  addCapture, allCaptures, displayStatus, exportCapture, fetchSent, forgetRecording, keepPiece, keepRecording, keptRecordings, openOutbox,
   pump, retryCapture, startPart,
 } from "./outbox.js";
 import {
@@ -14,14 +14,15 @@ import {
 } from "./ui.js";
 
 const PUMP_MS = 1500;
-const PROPOSALS_MS = 30_000;
-const PROPOSALS_WATCHED_MS = 5_000;
+const HISTORY_MS = 30_000;
+const HISTORY_WATCHED_MS = 5_000;
 const $ = selector => document.querySelector(selector);
 
 const state = {
-  captures: [],
+  captures: [], // on this device
+  sent: [], // on the server, from any device
   proposals: [],
-  proposalsError: false,
+  serverError: false,
   retentionDays: 30,
   sessionSchemes: [],
   webPush: false,
@@ -30,7 +31,12 @@ const state = {
   decided: null, // the entry just decided on, which offers the next proposal
 };
 const runnerLabel = name => state.runners[name]?.label || name || "The runner";
-const entries = () => historyEntries(state.captures, state.proposals);
+// This device's own copy of a capture wins: it has the recording.
+function knownCaptures() {
+  const here = new Set(state.captures.map(capture => capture.requestId));
+  return [...state.captures, ...state.sent.filter(capture => !here.has(capture.requestId))];
+}
+const entries = () => historyEntries(knownCaptures(), state.proposals);
 
 // ---- Addresses
 
@@ -95,7 +101,7 @@ function showScreen({ focus = true } = {}) {
     const list = scroller(key);
     if (list) list.scrollTop = scrolled.get(key) || 0;
   }
-  if (screen.name !== "capture") refreshProposals();
+  if (screen.name !== "capture") refreshHistory();
   document.title = { capture: "Capture", history: "History", note: "Note", proposal: "Proposal" }[screen.name];
   if (focus) $(`#view-${screen.name} h1`)?.focus({ preventScroll: true });
 }
@@ -311,7 +317,7 @@ async function readClipboard() {
 
 function drawLatest(all) {
   const entry = all.find(item => item.capture?.requestId === state.latest) ||
-    all.find(item => item.capture && !["completed", "failed"].includes(item.capture.status));
+    all.find(item => item.capture && !item.capture.elsewhere && !["completed", "failed"].includes(item.capture.status));
   const line = $("#latest-capture");
   const value = entry && [entry.id, entryState(entry, runnerLabel)[0], entryTitle(entry)];
   if (!changed("latest", value || null)) return;
@@ -365,13 +371,13 @@ function drawHistory(all, needs) {
     const day = dayOf(entry.at);
     return { url: entryUrl(entry), title: entryTitle(entry), text, kind, at: entry.at, time: day === "Today" ? timeOf(entry.at) : day, group: entryGroup(entry) };
   });
-  if (!changed("history", [active, needs, groups.work.length, rows, state.proposalsError])) return;
+  if (!changed("history", [active, needs, groups.work.length, rows, state.serverError])) return;
   $("#history-heading").textContent = needs ? `${needs} need${needs === 1 ? "s" : ""} you` : all.length ? "All clear" : "History";
   $("#working-count").textContent = groups.work.length ? ` ${groups.work.length}` : "";
   for (const button of document.querySelectorAll("[data-tab]")) {
     button.setAttribute("aria-pressed", String(button.dataset.tab === active));
   }
-  showMessage("#history-message", state.proposalsError ? "Proposals could not be loaded. This shows what is on this device." : "", state.proposalsError);
+  showMessage("#history-message", state.serverError ? "Could not reach the server, so this may be out of date." : "", state.serverError);
   const empty = $("#history-empty");
   empty.hidden = rows.length > 0;
   empty.textContent = all.length ? "Nothing here." : "What you capture will appear here.";
@@ -384,20 +390,21 @@ function drawHistory(all, needs) {
 // ---- A note's timeline
 
 const jobs = new Map(); // captures this device does not hold; false when the server has none
+const readingJobs = new Set();
 const comments = new Map(); // proposal ID -> { stamp, list }
 
-async function readMissing(entry, id) {
-  if (!entry?.capture && !id.startsWith("note:") && !jobs.has(id)) {
-    jobs.set(id, null);
-    try {
-      const response = await fetch(`/v1/jobs/${encodeURIComponent(id)}`, { cache: "no-store" });
-      if (response.ok) jobs.set(id, await response.json());
-      else if (response.status === 404) jobs.set(id, false);
-      else jobs.delete(id);
-    } catch (_error) {
-      jobs.delete(id);
-    }
-    draw();
+function readMissing(entry, id) {
+  const job = jobs.get(id);
+  const missing = entry?.capture?.elsewhere
+    ? job !== false && !(job?.updated_at >= entry.capture.updatedAt)
+    : !entry?.capture && !id.startsWith("note:") && !job && job !== false;
+  if (missing && !readingJobs.has(id)) {
+    readingJobs.add(id);
+    fetch(`/v1/jobs/${encodeURIComponent(id)}`, { cache: "no-store" }).then(async response => {
+      if (!response.ok && response.status !== 404) return;
+      jobs.set(id, response.ok && await response.json());
+      draw();
+    }).catch(() => {}).finally(() => readingJobs.delete(id)); // the next tick tries again
   }
   for (const proposal of entry?.proposals || []) {
     if (proposal.status === "pending" || comments.get(proposal.proposal_id)?.stamp === proposal.updated_at) continue;
@@ -456,7 +463,8 @@ function captureSteps(capture) {
       retry.disabled = true;
       try {
         await retryCapture(capture);
-        refresh();
+        if (capture.elsewhere) refreshHistory();
+        else refresh();
       } catch (_error) {
         showMessage(problem, "Could not retry. Check your connection and try again.", true);
         retry.disabled = false;
@@ -466,7 +474,7 @@ function captureSteps(capture) {
       quiet(capture.noteSaved
         ? "Your note is in the vault, but a later step failed. Retry finishes it and keeps any edits."
         : "The server still has this capture. Retry processes it again."),
-      ...(capture.elsewhere ? [] : [retry, problem]),
+      retry, problem,
     ] }));
   } else {
     steps.push(step("note", displayStatus(capture), { tone: "busy", body: capture.sendError
@@ -515,13 +523,16 @@ function drawNote(all, id) {
   let entry = all.find(item => item.id === id);
   readMissing(entry, id);
   const job = jobs.get(id);
-  if (job && !entry?.capture) {
+  const unread = job === undefined && !id.startsWith("note:");
+  if (job && (!entry?.capture || entry.capture.elsewhere)) {
     entry = { ...entry, id, at: job.created_at, capture: captureFromJob(job), proposals: entry?.proposals || [] };
+  } else if (entry?.capture?.elsewhere) {
+    entry = null; // only listed so far
   }
   const waiting = state.decided === id
     ? all.find(item => item.id !== id && item.proposals.some(proposal => proposal.status === "pending")) : null;
   const next = waiting?.proposals.find(proposal => proposal.status === "pending");
-  const value = [entry, entry?.proposals.map(proposal => comments.get(proposal.proposal_id)?.list), next?.proposal_id, state.runners, jobs.get(id) === null];
+  const value = [entry, entry?.proposals.map(proposal => comments.get(proposal.proposal_id)?.list), next?.proposal_id, state.runners, unread];
   // Rebuilding replaces the audio players, so let a playing recording finish first.
   if (isPlaying($("#note-steps")) || !changed("note", value)) return;
   const steps = $("#note-steps");
@@ -532,9 +543,9 @@ function drawNote(all, id) {
   if (next) $("#next-proposal").href = `/proposals/${encodeURIComponent(next.proposal_id)}`;
   if (!entry) {
     // Don't bring the owner back to a note that is gone.
-    if (jobs.get(id) !== null) keepHistoryPlace("/history");
+    if (!unread) keepHistoryPlace("/history");
     $("#note-heading").textContent = "Note";
-    $("#note-steps").replaceChildren(el("li", {}, quiet(jobs.get(id) === null ? "Loading…" : "This note could not be found.")));
+    $("#note-steps").replaceChildren(el("li", {}, quiet(unread ? "Loading…" : "This note could not be found.")));
     return;
   }
   $("#note-heading").textContent = dayOf(entry.at);
@@ -816,7 +827,7 @@ function drawProposal(proposal) {
       approve: reminder ? "Reminder set." : recordOnly ? "Approved." : "Run started.",
       retry: "Run started.", skip: "Skipped.", revise: "New proposal ready.",
     }[action]);
-    await refreshProposals();
+    await refreshHistory();
     deciding = false;
     if (openedProposal !== id || currentScreen().name !== "proposal") return;
     state.decided = proposal.request_id || `note:${proposal.note_path}`;
@@ -855,7 +866,7 @@ function reopenDock(id) {
       return;
     }
     toast("Reopened.");
-    refreshProposals();
+    refreshHistory();
     if (openedProposal === id && currentScreen().name === "proposal") openProposal(id);
   });
   return el("div", { class: "dock" }, problem, el("div", { class: "keys" }, reopen));
@@ -864,7 +875,8 @@ function reopenDock(id) {
 function sourceText(proposal) {
   if (!proposal.request_id) return `From ${proposal.note_path || "your vault"}`;
   const capture = state.captures.find(item => item.requestId === proposal.request_id) ||
-    (jobs.get(proposal.request_id) && captureFromJob(jobs.get(proposal.request_id)));
+    (jobs.get(proposal.request_id) && captureFromJob(jobs.get(proposal.request_id))) ||
+    state.sent.find(item => item.requestId === proposal.request_id);
   const text = capture && captureText(capture);
   return text ? `“${text.length > 280 ? `${text.slice(0, 280)}…` : text}”` : "From one of your captures";
 }
@@ -877,21 +889,19 @@ async function refresh() {
   draw();
 }
 
-let readingProposals = null;
-let proposalsReadAt = 0;
-function refreshProposals() {
-  readingProposals ||= (async () => {
-    proposalsReadAt = Date.now();
-    try {
-      state.proposals = await fetchProposals() || [];
-      state.proposalsError = false;
-    } catch (_error) {
-      state.proposalsError = true;
-    }
+let readingHistory = null;
+let historyReadAt = 0;
+function refreshHistory() {
+  readingHistory ||= (async () => {
+    historyReadAt = Date.now();
+    const [proposals, sent] = await Promise.allSettled([fetchProposals(), fetchSent(state.retentionDays)]);
+    if (proposals.status === "fulfilled") state.proposals = proposals.value || [];
+    if (sent.status === "fulfilled") state.sent = sent.value;
+    state.serverError = [proposals, sent].some(result => result.status === "rejected");
     draw();
     followProposal();
-  })().finally(() => { readingProposals = null; });
-  return readingProposals;
+  })().finally(() => { readingHistory = null; });
+  return readingHistory;
 }
 
 async function tick() {
@@ -901,7 +911,7 @@ async function tick() {
   if (document.visibilityState !== "visible") return;
   // Elsewhere only the count needs it, unless the owner is following a note just sent.
   const watched = currentScreen().name !== "capture" || state.latest;
-  if (Date.now() - proposalsReadAt >= (watched ? PROPOSALS_WATCHED_MS : PROPOSALS_MS)) refreshProposals();
+  if (Date.now() - historyReadAt >= (watched ? HISTORY_WATCHED_MS : HISTORY_MS)) refreshHistory();
 }
 
 const hasDraft = () => isRecording() || Boolean(voice) || forwardComment.hasContent() ||
@@ -1099,7 +1109,7 @@ async function start() {
       state.sessionSchemes = settings.session_link_schemes || [];
       state.webPush = settings.web_push === true;
     }
-    $("#retention-message").textContent = `Captures stay on this device for ${state.retentionDays} days after they finish.`;
+    $("#retention-message").textContent = `Recordings can be played on this device for ${state.retentionDays} days after they finish.`;
   } catch (_error) {
     // The shell and default retention remain usable offline.
   }
@@ -1115,14 +1125,14 @@ async function start() {
   if ("serviceWorker" in navigator) navigator.serviceWorker.register("/service-worker.js", { scope: "/" }).catch(() => {});
   if (state.webPush && "serviceWorker" in navigator && "PushManager" in window && "Notification" in window) startNotifications();
 
-  refreshProposals();
+  refreshHistory();
   await tick();
   window.setInterval(tick, PUMP_MS);
-  window.addEventListener("focus", refreshProposals);
+  window.addEventListener("focus", refreshHistory);
   window.addEventListener("online", refresh);
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState !== "visible") return;
-    refreshProposals();
+    refreshHistory();
     openRecordedPushTarget();
     // An app brought back from the background isn't loaded again, so look for a new version here.
     navigator.serviceWorker?.getRegistration().then(found => found?.update()).catch(() => {});

@@ -73,6 +73,7 @@ def create_api(config: Config, store: JobStore) -> web.Application:
 
     app.router.add_post("/v1/voice-notes", _upload)
     app.router.add_get("/v1/threads", _get_threads)
+    app.router.add_get("/v1/jobs", _get_jobs)
     app.router.add_get("/v1/jobs/{request_id}", _get_job)
     app.router.add_post("/v1/jobs/{request_id}/retry", _retry_job)
     return app
@@ -281,6 +282,37 @@ async def _upload(request: web.Request) -> web.Response:
     return web.json_response(_job_json(saved, not created), status=202)
 
 
+PREVIEW_CHARACTERS = 240
+
+
+async def _get_jobs(request: web.Request) -> web.Response:
+    """The latest captures from every client, newest first, each with a short preview."""
+    limit = _limit(request, default=50, most=200)
+    store = request.app[STORE_KEY]
+
+    def recent() -> list[dict]:
+        return [
+            {
+                "request_id": job.request_id,
+                "form": job.form,
+                "status": job.status,
+                "note_path": job.note_path,
+                "created_at": job.created_at,
+                "updated_at": job.updated_at,
+                "preview": _preview(job),
+            }
+            for job in store.recent_jobs(limit)
+        ]
+
+    return web.json_response({"jobs": await asyncio.to_thread(recent)})
+
+
+def _preview(job: Job) -> str | None:
+    """How the capture starts: the owner's own words when there are any."""
+    text = job.text or job.comment or _transcript(job) or job.forwarded_text
+    return text[:PREVIEW_CHARACTERS] if text else None
+
+
 async def _get_job(request: web.Request) -> web.Response:
     try:
         request_id = _uuid(request.match_info["request_id"])
@@ -323,7 +355,9 @@ async def _retry_job(request: web.Request) -> web.Response:
     try:
         note_sha256 = await asyncio.to_thread(writer.current_note_sha256, job)
     except (OSError, ValueError) as error:
-        raise web.HTTPServiceUnavailable(text="the saved note could not be read") from error
+        raise web.HTTPServiceUnavailable(
+            text="the saved note could not be read"
+        ) from error
     retried = await asyncio.to_thread(store.retry_failed, request_id, note_sha256)
     if retried is None:
         raise web.HTTPConflict(text="only failed captures can be retried")
@@ -332,11 +366,16 @@ async def _retry_job(request: web.Request) -> web.Response:
     return web.json_response(_job_json(retried), status=202)
 
 
-async def _get_threads(request: web.Request) -> web.Response:
+def _limit(request: web.Request, *, default: int, most: int) -> int:
     try:
-        limit = int(request.query.get("limit", "10"))
+        limit = int(request.query.get("limit", default))
     except ValueError:
-        raise web.HTTPBadRequest(text="limit must be an integer from 1 to 20")
-    if not 1 <= limit <= 20:
-        raise web.HTTPBadRequest(text="limit must be an integer from 1 to 20")
+        limit = 0
+    if not 1 <= limit <= most:
+        raise web.HTTPBadRequest(text=f"limit must be an integer from 1 to {most}")
+    return limit
+
+
+async def _get_threads(request: web.Request) -> web.Response:
+    limit = _limit(request, default=10, most=20)
     return web.json_response({"threads": request.app[STORE_KEY].recent_threads(limit)})

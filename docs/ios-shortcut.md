@@ -18,4 +18,6 @@ Phones cannot reach `127.0.0.1`. Bind intake to a private interface and restrict
 5. Show the response. HTTP `202`, `status: received` means saved, not transcribed.
 6. Poll `GET http://<private-service-address>:8791/v1/jobs/<request_id>` for `completed` or `failed`. List recent threads with `GET http://<private-service-address>:8791/v1/threads?limit=10`.
 
+Captures sent this way also appear in the capture app's History.
+
 `multipart form required`? Use Form body and File audio, not text. New request IDs submit new jobs. Retry the same recording with its original ID.

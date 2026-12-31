@@ -505,3 +505,61 @@ async def test_same_origin_and_headerless_writes_are_accepted(config: Config):
             "/v1/threads", headers={"Origin": "https://attacker.example"}
         )
         assert response.status == 200
+
+
+@pytest.mark.asyncio
+async def test_lists_captures_from_every_client_newest_first(config: Config):
+    store = JobStore(config.state_dir / "jobs.sqlite3")
+    transcript = config.state_dir / "heard.txt"
+    transcript.write_text("w" * 500, encoding="utf-8")
+
+    def add(minute: int, **details) -> str:
+        request_id = str(uuid.uuid4())
+        at = f"2026-09-09T01:{minute:02}:00+00:00"
+        store.create_or_get(
+            Job(
+                request_id=request_id,
+                thread_id=request_id,
+                sha256="a" * 64,
+                original_filename="memo.m4a",
+                stored_filename="",
+                content_type="audio/mp4",
+                byte_count=3,
+                spool_path="",
+                created_at=at,
+                updated_at=at,
+                **details,
+            )
+        )
+        return request_id
+
+    add(0, form="typed", text="beyond the limit")
+    unheard = add(1)
+    link = add(2, form="forwarded", forwarded_text="https://example.invalid")
+    commented = add(3, form="forwarded", forwarded_text="shared", comment="my words")
+    spoken = add(4, transcript_path=str(transcript), status="completed")
+
+    async with TestClient(TestServer(create_api(config, store))) as client:
+        response = await client.get("/v1/jobs?limit=4")
+        payload = await response.json()
+        rejected = [
+            (await client.get(f"/v1/jobs?limit={limit}")).status
+            for limit in ("nope", "0", "201")
+        ]
+
+    assert [(job["request_id"], job["preview"]) for job in payload["jobs"]] == [
+        (spoken, "w" * 240),
+        (commented, "my words"),
+        (link, "https://example.invalid"),
+        (unheard, None),
+    ]
+    assert payload["jobs"][0] == {
+        "request_id": spoken,
+        "form": "voice",
+        "status": "completed",
+        "note_path": None,
+        "created_at": "2026-09-09T01:04:00+00:00",
+        "updated_at": "2026-09-09T01:04:00+00:00",
+        "preview": "w" * 240,
+    }
+    assert rejected == [400, 400, 400]

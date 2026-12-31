@@ -64,12 +64,14 @@ const withStatus = (entry, ...statuses) => entry.proposals.findLast(proposal => 
 
 // Who has to act next: "you", the server or a runner ("work"), or nobody ("done").
 export function entryGroup(entry) {
-  if (entry.capture?.status === "failed" || withStatus(entry, "pending", "failed")) return "you";
-  if ((entry.capture && entry.capture.status !== "completed") || entry.proposals.some(underWay)) return "work";
+  const { capture } = entry;
+  if ((capture?.status === "failed" && !capture.old) || withStatus(entry, "pending", "failed")) return "you";
+  if ((capture && !["completed", "failed"].includes(capture.status)) || entry.proposals.some(underWay)) return "work";
   return "done";
 }
 
 export function captureText(capture) {
+  if (capture.previewText && capture.elsewhere) return capture.previewText;
   if (capture.form === "typed") return capture.text;
   if (capture.form === "forwarded") return capture.comment || capture.transcript || capture.forwardedText;
   return capture.transcript || noteName(capture.notePath) || "Voice note";
