@@ -7,6 +7,7 @@ import secrets
 import sqlite3
 import stat
 import uuid
+from collections.abc import Callable
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, fields, replace
 from datetime import UTC, datetime, timedelta
@@ -26,6 +27,14 @@ class LeaseLost(RuntimeError):
 
 class SpoolIntegrityError(RuntimeError):
     pass
+
+
+class CaptureBusy(RuntimeError):
+    pass
+
+
+# A proposer still marked as running after this long was cut off by a restart.
+PROPOSER_ABANDONED = timedelta(hours=1)
 
 
 class _Connection(sqlite3.Connection):
@@ -700,13 +709,77 @@ class JobStore:
             rows = db.execute("SELECT * FROM jobs ORDER BY created_at").fetchall()
         return [self._row(row) for row in rows]
 
-    def recent_jobs(self, limit: int) -> list[Job]:
+    def recent_jobs(self, limit: int | None = None) -> list[Job]:
         with closing(self._connect()) as db, db:
             rows = db.execute(
                 "SELECT * FROM jobs ORDER BY created_at DESC, request_id DESC LIMIT ?",
-                (limit,),
+                (-1 if limit is None else limit,),
             ).fetchall()
         return [self._row(row) for row in rows]
+
+    def delete_capture(
+        self,
+        request_id: str,
+        archive_dir: Path,
+        remove_files: Callable[[Job, list[Path]], None],
+    ) -> bool:
+        """Remove a capture, its recording and its proposals. False if there is none.
+
+        ``remove_files`` gets the job and the audio of its proposal comments. Files go
+        first, under the write lock: if one cannot be removed the records stay, so
+        deleting can be tried again.
+        """
+        now = datetime.now(UTC)
+        with closing(self._connect()) as db:
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                row = db.execute(
+                    "SELECT * FROM jobs WHERE request_id = ?", (request_id,)
+                ).fetchone()
+                if row is None:
+                    db.rollback()
+                    return False
+                working = (
+                    row["status"] not in TERMINAL_STATUSES
+                    or (row["claim_expires_at"] or "") > now.isoformat()
+                    or db.execute(
+                        "SELECT 1 FROM proposer_runs WHERE request_id = ? "
+                        "AND status = 'running' AND updated_at > ? UNION ALL "
+                        "SELECT 1 FROM proposals WHERE request_id = ? AND status = 'running'",
+                        (
+                            request_id,
+                            (now - PROPOSER_ABANDONED).isoformat(),
+                            request_id,
+                        ),
+                    ).fetchone()
+                )
+                if working:
+                    raise CaptureBusy("capture is still being worked on")
+                own = "(SELECT proposal_id FROM proposals WHERE request_id = ?)"
+                comments = db.execute(
+                    "SELECT audio_path FROM proposal_comments "
+                    f"WHERE audio_path IS NOT NULL AND proposal_id IN {own}",
+                    (request_id,),
+                ).fetchall()
+                remove_files(
+                    self._row(row),
+                    [Path(comment["audio_path"]) for comment in comments],
+                )
+                if row["archive_path"] and row["archive_deleted_at"] is None:
+                    self._delete_archive(row, archive_dir)
+                for table in ("proposal_run_events", "proposal_comments"):
+                    db.execute(
+                        f"DELETE FROM {table} WHERE proposal_id IN {own}", (request_id,)
+                    )
+                for table in ("proposals", "proposer_runs", "jobs"):
+                    db.execute(
+                        f"DELETE FROM {table} WHERE request_id = ?", (request_id,)
+                    )
+                db.commit()
+                return True
+            except BaseException:
+                db.rollback()
+                raise
 
     def recent_threads(self, limit: int) -> list[dict[str, Any]]:
         with closing(self._connect()) as db, db:

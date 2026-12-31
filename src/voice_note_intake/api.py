@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import logging
 import uuid
 from dataclasses import asdict
 from pathlib import Path, PurePath
@@ -10,13 +11,18 @@ from urllib.parse import urlsplit
 from aiohttp import web
 
 from .config import Config
+from .mounts import archive_available
 from .spool import EmptyUpload, UploadTooLarge, durable_unlink, spool_stream
-from .store import Job, JobStore, SpoolIntegrityError
+from .store import CaptureBusy, Job, JobStore, SpoolIntegrityError
 from .writer import InboxWriter
 
 CONFIG_KEY = web.AppKey("config", Config)
 STORE_KEY = web.AppKey("store", JobStore)
 WAKE_KEY = web.AppKey("wake_worker", object)
+# Publishes a deleted note; None when the configured sync refuses deletions.
+PUBLISH_DELETION_KEY = web.AppKey("publish_deletion", object)
+
+log = logging.getLogger(__name__)
 
 
 def _uuid(value: str | None, *, generate: bool = False) -> str:
@@ -75,6 +81,7 @@ def create_api(config: Config, store: JobStore) -> web.Application:
     app.router.add_get("/v1/threads", _get_threads)
     app.router.add_get("/v1/jobs", _get_jobs)
     app.router.add_get("/v1/jobs/{request_id}", _get_job)
+    app.router.add_delete("/v1/jobs/{request_id}", _delete_job)
     app.router.add_post("/v1/jobs/{request_id}/retry", _retry_job)
     return app
 
@@ -283,14 +290,22 @@ async def _upload(request: web.Request) -> web.Response:
 
 
 PREVIEW_CHARACTERS = 240
+PREVIEW_LEAD = 30
 
 
 async def _get_jobs(request: web.Request) -> web.Response:
-    """The latest captures from every client, newest first, each with a short preview."""
+    """The latest captures from every client, newest first, each with a short preview.
+
+    With ``q``, only those containing every word of it, previewed where it is found.
+    """
     limit = _limit(request, default=50, most=200)
+    words = request.query.get("q", "").casefold().split()
     store = request.app[STORE_KEY]
 
     def recent() -> list[dict]:
+        jobs = store.recent_jobs(None if words else limit)
+        if words:
+            jobs = [job for job in jobs if _contains(job, words)][:limit]
         return [
             {
                 "request_id": job.request_id,
@@ -299,18 +314,40 @@ async def _get_jobs(request: web.Request) -> web.Response:
                 "note_path": job.note_path,
                 "created_at": job.created_at,
                 "updated_at": job.updated_at,
-                "preview": _preview(job),
+                "preview": _preview(job, words),
             }
-            for job in store.recent_jobs(limit)
+            for job in jobs
         ]
 
     return web.json_response({"jobs": await asyncio.to_thread(recent)})
 
 
-def _preview(job: Job) -> str | None:
-    """How the capture starts: the owner's own words when there are any."""
-    text = job.text or job.comment or _transcript(job) or job.forwarded_text
-    return text[:PREVIEW_CHARACTERS] if text else None
+def _texts(job: Job) -> list[str]:
+    """What was captured, the owner's own words first."""
+    texts = (job.text, job.comment, _transcript(job), job.forwarded_text)
+    return [text for text in texts if text]
+
+
+def _contains(job: Job, words: list[str]) -> bool:
+    title = PurePath(job.note_path).stem if job.note_path else ""
+    found = "\n".join([*_texts(job), title, job.source_title or ""]).casefold()
+    return all(word in found for word in words)
+
+
+def _preview(job: Job, words: list[str]) -> str | None:
+    """How the capture starts, or the part around the first word searched for."""
+    texts = _texts(job)
+    if not texts:
+        return None
+    if words:
+        for text in texts:
+            at = text.casefold().find(words[0])
+            if at > PREVIEW_LEAD * 2:
+                start = at - PREVIEW_LEAD
+                return "…" + text[start : start + PREVIEW_CHARACTERS]
+            if at >= 0:
+                return text[:PREVIEW_CHARACTERS]
+    return texts[0][:PREVIEW_CHARACTERS]
 
 
 async def _get_job(request: web.Request) -> web.Response:
@@ -364,6 +401,57 @@ async def _retry_job(request: web.Request) -> web.Response:
     if wake := request.app.get(WAKE_KEY):
         wake()
     return web.json_response(_job_json(retried), status=202)
+
+
+async def _delete_job(request: web.Request) -> web.Response:
+    """Delete a finished capture; ``?note=true`` deletes its note from the vault too."""
+    try:
+        request_id = _uuid(request.match_info["request_id"])
+    except ValueError:
+        raise web.HTTPBadRequest(text="invalid request ID")
+    config = request.app[CONFIG_KEY]
+    publish = request.app.get(PUBLISH_DELETION_KEY)
+    with_note = request.query.get("note") == "true"
+    if with_note and publish is None:
+        raise web.HTTPConflict(text="the vault sync does not publish deleted notes")
+    note_deleted = False
+
+    def remove_files(job: Job, comment_audio: list[Path]) -> None:
+        nonlocal note_deleted
+        # Without its mount the archive looks empty, and the recording would be left behind.
+        if job.archive_path and not job.archive_deleted_at:
+            if not archive_available(config.archive_dir, config.require_nfs_mount)[0]:
+                raise OSError("archive root is unavailable")
+        if with_note:
+            note_deleted = InboxWriter(config).delete_note(job)
+        files = [*comment_audio]
+        if job.spool_path:
+            files.append(Path(job.spool_path))
+        if job.transcript_path:
+            heard = Path(job.transcript_path)
+            files += [heard, heard.with_suffix(".clean.txt")]
+        for path in files:
+            durable_unlink(path)
+
+    try:
+        deleted = await asyncio.to_thread(
+            request.app[STORE_KEY].delete_capture,
+            request_id,
+            config.archive_dir,
+            remove_files,
+        )
+    except CaptureBusy as error:
+        raise web.HTTPConflict(text=str(error)) from error
+    except (OSError, ValueError) as error:
+        log.exception("could not delete capture %s", request_id)
+        raise web.HTTPServiceUnavailable(
+            text="the capture could not be deleted"
+        ) from error
+    if not deleted:
+        raise web.HTTPNotFound()
+    if note_deleted:
+        publish()
+    return web.json_response({"note_deleted": note_deleted})
 
 
 def _limit(request: web.Request, *, default: int, most: int) -> int:

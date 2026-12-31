@@ -2,12 +2,19 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import logging
 import os
 from collections.abc import AsyncIterator
 
 from aiohttp import web
 
-from .api import CONFIG_KEY, STORE_KEY, WAKE_KEY, create_api
+from .api import (
+    CONFIG_KEY,
+    PUBLISH_DELETION_KEY,
+    STORE_KEY,
+    WAKE_KEY,
+    create_api,
+)
 from .capture_app import add_capture_routes
 from .clients import ExternalClients
 from .config import Config
@@ -25,12 +32,14 @@ from .proposals import (
 from .spool import open_private_directory, private_directory_available
 from .worker import Worker
 from .writer import InboxWriter
-from .vault_sync import create_vault_sync
+from .vault_sync import VaultSync, create_vault_sync
 from .web_push import WebPushSender, load_or_create_vapid
 
 CLIENTS_KEY = web.AppKey("clients", ExternalClients)
 WORKER_KEY = web.AppKey("worker", Worker)
 PROPOSAL_SCHEDULER_KEY = web.AppKey("proposal_scheduler", ProposalScheduler)
+
+log = logging.getLogger(__name__)
 
 
 def _path_available(path) -> bool:
@@ -124,6 +133,25 @@ async def _lifecycle(app: web.Application) -> AsyncIterator[None]:
             await clients.close()
 
 
+def _deletion_publisher(syncer):
+    """Publishes in the background; a failed attempt is left to the next sync."""
+    tasks: set[asyncio.Task] = set()
+
+    async def sync() -> None:
+        try:
+            await asyncio.to_thread(syncer.run)
+        except Exception:
+            log.exception("could not publish a deleted note")
+
+    def publish() -> None:
+        if syncer is not None:
+            task = asyncio.create_task(sync())
+            tasks.add(task)
+            task.add_done_callback(tasks.discard)
+
+    return publish
+
+
 def create_app(
     config: Config | None = None,
     *,
@@ -139,7 +167,11 @@ def create_app(
         os.close(open_private_directory(path, create=True, label=label))
     store = JobStore(config.state_dir / "jobs.sqlite3")
     app = create_api(config, store)
-    add_capture_routes(app, config)
+    # The built-in sync refuses to publish while a tracked note is missing.
+    delete_notes = not isinstance(syncer, VaultSync)
+    add_capture_routes(app, config, delete_notes=delete_notes)
+    if delete_notes:
+        app[PUBLISH_DELETION_KEY] = _deletion_publisher(syncer)
     clients = ExternalClients(config)
     if config.web_push_enabled:
         sender = WebPushSender(

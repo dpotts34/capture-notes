@@ -18,7 +18,9 @@ async def app_page(_request: web.Request) -> web.Response:
     )
 
 
-def add_capture_routes(app: web.Application, config: Config) -> None:
+def add_capture_routes(
+    app: web.Application, config: Config, *, delete_notes: bool = True
+) -> None:
     async def asset(request: web.Request) -> web.FileResponse:
         name = request.path.removeprefix("/")
         headers = None
@@ -36,6 +38,7 @@ def add_capture_routes(app: web.Application, config: Config) -> None:
             {
                 "retention_days": config.capture_retention_days,
                 "web_push": config.web_push_enabled,
+                "delete_notes": delete_notes,
                 "session_link_schemes": list(config.session_link_schemes),
             }
         )

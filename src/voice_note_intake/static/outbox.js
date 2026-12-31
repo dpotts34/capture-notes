@@ -50,7 +50,10 @@ function change(work) {
     transaction.onabort = () => reject(transaction.error);
   });
 }
-const saveCapture = capture => change(store => store.put(capture));
+// Deleted while the app is open: nothing still under way may save it back.
+const deleted = new Set();
+export const isDeleted = id => deleted.has(id);
+const saveCapture = async capture => deleted.has(capture.requestId) || change(store => store.put(capture));
 
 // ---- The recording in progress, kept piece by piece until it is sent or discarded,
 // so it survives the app being closed. A database of its own: raising the version of
@@ -223,9 +226,11 @@ export async function addCapture(capture) {
 }
 
 // The latest captures the server has, whichever device or shortcut sent them. These are
-// only listed, with the start of their text; opening one reads the rest.
-export async function fetchSent(retentionDays) {
-  const response = await fetch("/v1/jobs?limit=200", { cache: "no-store" });
+// only listed, with the start of their text; opening one reads the rest. A search lists
+// those that contain every word, with the text around the first.
+export async function fetchSent(retentionDays, search = "") {
+  const query = new URLSearchParams({ limit: 200, ...(search && { q: search }) });
+  const response = await fetch(`/v1/jobs?${query}`, { cache: "no-store" });
   if (!response.ok) throw new Error("Could not load captures.");
   const cutoff = Date.now() - retentionDays * 24 * 60 * 60 * 1000;
   return (await response.json()).jobs.map(job => ({
@@ -245,6 +250,23 @@ export async function retryCapture(capture) {
   await settled();
   const { noteSaved, ...rest } = capture;
   await saveCapture({ ...rest, status: "received" });
+}
+
+// Deletes the capture everywhere: on the server, when it got there, then on this device.
+// Returns whether its vault note was deleted too.
+export async function deleteCapture(capture, withNote) {
+  await settled(); // it may be on its way right now
+  const copy = (await allCaptures()).find(item => item.requestId === capture.requestId);
+  let noteDeleted = false;
+  if (!copy || copy.received) {
+    const response = await fetch(`/v1/jobs/${encodeURIComponent(capture.requestId)}${withNote ? "?note=true" : ""}`, { method: "DELETE" });
+    if (response.status === 409) throw new Error("An agent or the server is still working on this. Try again when it has finished.");
+    if (!response.ok && response.status !== 404) throw new Error("The server could not delete this. Try again later.");
+    noteDeleted = response.ok && (await response.json()).note_deleted;
+  }
+  deleted.add(capture.requestId);
+  await change(store => store.delete(capture.requestId));
+  return noteDeleted;
 }
 
 export function exportCapture(capture, field = "audioBlob") {

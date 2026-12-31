@@ -81,6 +81,16 @@ export const noteName = path => (path ? path.split("/").at(-1).replace(/\.md$/, 
 export const entryTitle = entry =>
   (entry.capture && (captureText(entry.capture) || entry.capture.previewText || "Capture")) || entry.proposals.at(-1).reason;
 
+// Whether a note holds every word searched for, in what this device knows of it. The
+// server searches the full text of what it has.
+export function matches({ capture, notePath, proposals }, words) {
+  const text = [
+    capture?.text, capture?.comment, capture?.transcript, capture?.forwardedText, capture?.previewText,
+    noteName(capture?.notePath || notePath), ...proposals.map(proposal => proposal.reason),
+  ].join("\n").toLowerCase();
+  return words.every(word => text.includes(word));
+}
+
 // Where a note stands, in a few words, and how to show it.
 export function entryState(entry, runnerLabel) {
   const { capture } = entry;

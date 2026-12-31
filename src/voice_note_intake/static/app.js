@@ -1,12 +1,12 @@
 // The capture app: one page with four screens (capture, history, a note's timeline,
 // a proposal). The address decides which one is shown, so links and Back work.
 import {
-  addCapture, allCaptures, displayStatus, exportCapture, fetchSent, forgetRecording, keepPiece, keepRecording, keptRecordings, openOutbox,
-  pump, retryCapture, startPart,
+  addCapture, allCaptures, deleteCapture, displayStatus, exportCapture, fetchSent, forgetRecording, isDeleted, keepPiece, keepRecording,
+  keptRecordings, openOutbox, pump, retryCapture, startPart,
 } from "./outbox.js";
 import {
   approvedText, canDecide, captureText, entryGroup, entryState, entryTitle, entryUrl, fetchProposal, fetchProposals,
-  historyEntries, kindName, layoutText, noteLink, noteName, resultName, sessionLink, splitQuestions, urlFor,
+  historyEntries, kindName, layoutText, matches, noteLink, noteName, resultName, sessionLink, splitQuestions, urlFor,
 } from "./proposals.js";
 import {
   clock, composer, dayOf, drawWave, el, icon, isPlaying, isRecording, joinRecordings, keepAwake, player, record, releasePlayers,
@@ -23,6 +23,9 @@ const state = {
   sent: [], // on the server, from any device
   proposals: [],
   serverError: false,
+  search: "", // what is searched for in the history
+  found: [], // the captures the server found for it
+  deleteNotes: false, // whether a note can be deleted along with its capture
   retentionDays: 30,
   sessionSchemes: [],
   webPush: false,
@@ -36,7 +39,8 @@ function knownCaptures() {
   const here = new Set(state.captures.map(capture => capture.requestId));
   return [...state.captures, ...state.sent.filter(capture => !here.has(capture.requestId))];
 }
-const entries = () => historyEntries(knownCaptures(), state.proposals);
+const entries = (captures = knownCaptures()) =>
+  historyEntries(captures, state.proposals).filter(entry => !isDeleted(entry.id));
 
 // ---- Addresses
 
@@ -78,6 +82,7 @@ function showScreen({ focus = true } = {}) {
     if (list) scrolled.set(shown, list.scrollTop);
     if (isRecording()) stopRecording();
     releasePlayers($("#note-steps"));
+    closeDelete();
   }
   if (screen.name !== "note") state.decided = null;
   // This page has now been visited, however it was reached.
@@ -366,12 +371,14 @@ function drawHistory(all, needs) {
   const groups = Object.fromEntries(TABS.map(name => [name, name === "all" ? all : all.filter(entry => entryGroup(entry) === name)]));
   // Without a choice, open on the first tab that has something.
   const active = tab || TABS.find(name => groups[name].length) || "all";
-  const rows = groups[active].map(entry => {
+  const searching = Boolean(state.search);
+  const list = searching ? searchResults() : groups[active];
+  const rows = list.map(entry => {
     const [text, kind] = entryState(entry, runnerLabel);
     const day = dayOf(entry.at);
-    return { url: entryUrl(entry), title: entryTitle(entry), text, kind, at: entry.at, time: day === "Today" ? timeOf(entry.at) : day, group: entryGroup(entry) };
+    return { url: entryUrl(entry), title: (searching && foundText(entry)) || entryTitle(entry), text, kind, at: entry.at, time: day === "Today" ? timeOf(entry.at) : day, group: entryGroup(entry) };
   });
-  if (!changed("history", [active, needs, groups.work.length, rows, state.serverError])) return;
+  if (!changed("history", [active, needs, groups.work.length, rows, state.search, state.serverError])) return;
   $("#history-heading").textContent = needs ? `${needs} need${needs === 1 ? "s" : ""} you` : all.length ? "All clear" : "History";
   $("#working-count").textContent = groups.work.length ? ` ${groups.work.length}` : "";
   for (const button of document.querySelectorAll("[data-tab]")) {
@@ -380,11 +387,51 @@ function drawHistory(all, needs) {
   showMessage("#history-message", state.serverError ? "Could not reach the server, so this may be out of date." : "", state.serverError);
   const empty = $("#history-empty");
   empty.hidden = rows.length > 0;
-  empty.textContent = all.length ? "Nothing here." : "What you capture will appear here.";
+  empty.textContent = searching ? `Nothing found for “${state.search}”.` : all.length ? "Nothing here." : "What you capture will appear here.";
+  $("#history-tabs").hidden = searching;
+  $("#clear-search").hidden = !searching;
   $("#history-list").replaceChildren(...rows.map(row => el("li", {},
     el("a", { class: `row ${row.group}`, href: row.url },
       el("span", { class: "row-text" }, el("b", {}, row.title.slice(0, 220)), el("small", { class: row.kind }, row.text)),
       el("time", { datetime: row.at }, row.time)))));
+}
+
+// Searching looks through every note, whichever tab was open.
+
+function searchResults() {
+  const here = knownCaptures();
+  const listed = new Set(here.map(capture => capture.requestId));
+  const found = new Set(state.found.map(capture => capture.requestId));
+  const words = state.search.toLowerCase().split(/\s+/);
+  return entries([...here, ...state.found.filter(capture => !listed.has(capture.requestId))])
+    .filter(entry => found.has(entry.id) || matches(entry, words));
+}
+const foundText = entry => state.found.find(capture => capture.requestId === entry.id)?.previewText;
+
+let searchTimer;
+function search(text) {
+  const wanted = text.trim();
+  if (wanted === state.search) return;
+  state.search = wanted;
+  state.found = [];
+  $("#history-scroll").scrollTop = 0;
+  draw();
+  clearTimeout(searchTimer);
+  if (wanted) searchTimer = setTimeout(searchServer, 250);
+}
+
+async function searchServer() {
+  const wanted = state.search;
+  try {
+    const found = await fetchSent(state.retentionDays, wanted);
+    if (state.search !== wanted) return;
+    state.found = found;
+    state.serverError = false;
+  } catch (_error) {
+    if (state.search !== wanted) return;
+    state.serverError = true;
+  }
+  draw();
 }
 
 // ---- A note's timeline
@@ -540,6 +587,7 @@ function drawNote(all, id) {
   const atEnd = steps.dataset.note !== id || steps.scrollHeight - steps.scrollTop - steps.clientHeight < 40;
   releasePlayers(steps);
   $("#next-proposal").hidden = !next;
+  drawDelete(entry);
   if (next) $("#next-proposal").href = `/proposals/${encodeURIComponent(next.proposal_id)}`;
   if (!entry) {
     // Don't bring the owner back to a note that is gone.
@@ -557,6 +605,61 @@ function drawNote(all, id) {
   );
   steps.dataset.note = id;
   if (atEnd) steps.scrollTop = steps.scrollHeight;
+}
+
+// Deleting asks first, in place of the tabs.
+
+function closeDelete() {
+  $("#note-delete").hidden = true;
+  $("#note-delete").replaceChildren();
+  $("#tabs").hidden = false;
+}
+
+function drawDelete(entry) {
+  const button = $("#delete-capture");
+  const capture = entry?.capture;
+  // Something being worked on can be deleted once it is finished.
+  button.hidden = !capture || (capture.received && !["completed", "failed"].includes(capture.status)) ||
+    entry.proposals.some(proposal => proposal.status === "running");
+  if (button.hidden && !$("#note-delete").hidden && !$("#note-delete").querySelector(":disabled")) closeDelete();
+  button.onclick = () => askDelete(entry);
+}
+
+function askDelete(entry) {
+  const { capture } = entry;
+  const problem = el("p", { class: "message error", role: "alert" });
+  const note = capture.notePath && state.deleteNotes ? el("input", { type: "checkbox" }) : null;
+  const cancel = el("button", { class: "key", type: "button", onclick: () => { closeDelete(); $("#delete-capture").focus(); } }, "Cancel");
+  const confirm = el("button", { class: "key primary", type: "button" }, "Delete");
+  const what = [capture.form === "voice" && "its recording", "its text", entry.proposals.length && "its proposals"].filter(Boolean);
+  confirm.addEventListener("click", async () => {
+    const controls = [cancel, confirm, note].filter(Boolean);
+    controls.forEach(item => { item.disabled = true; });
+    confirm.textContent = "Deleting…";
+    problem.textContent = "";
+    let noteDeleted;
+    try {
+      noteDeleted = await deleteCapture(capture, Boolean(note?.checked));
+    } catch (error) {
+      problem.textContent = error instanceof TypeError ? "Could not reach the server. Check your connection and try again." : error.message;
+      confirm.textContent = "Delete";
+      controls.forEach(item => { item.disabled = false; });
+      return;
+    }
+    toast(note?.checked && !noteDeleted ? "Deleted. Its note was not in the vault any more." : "Deleted.");
+    state.captures = await allCaptures();
+    if (currentScreen().id === entry.id) navigate("/history", { replace: true });
+    else draw();
+  });
+  $("#note-delete").replaceChildren(el("div", { class: "change", role: "group", "aria-labelledby": "delete-title" },
+    el("h2", { id: "delete-title", tabindex: -1 }, "Delete this capture?"),
+    quiet(`This removes ${new Intl.ListFormat("en", { type: "conjunction" }).format(what)} for good.${
+      capture.notePath && !note ? " The note stays in your vault." : ""}`),
+    note && el("label", { class: "check" }, note, "Also delete the note from my vault"),
+    problem, el("div", { class: "keys split" }, cancel, confirm)));
+  $("#tabs").hidden = true;
+  $("#note-delete").hidden = false;
+  $("#delete-title").focus({ preventScroll: true });
 }
 
 // ---- A proposal
@@ -1079,6 +1182,13 @@ async function start() {
   $("#read-clipboard").addEventListener("click", readClipboard);
   $("#capture-text").addEventListener("input", readyButtons);
   $("#forwarded-text").addEventListener("input", readyButtons);
+  $("#clear-search").append(icon("close"));
+  $("#history-search").addEventListener("input", event => search(event.target.value));
+  $("#clear-search").addEventListener("click", () => {
+    $("#history-search").value = "";
+    search("");
+    $("#history-search").focus();
+  });
   for (const button of document.querySelectorAll("[data-screen]")) {
     button.addEventListener("click", () => { stopRecording(); showPanel(button.dataset.screen); });
   }
@@ -1108,6 +1218,7 @@ async function start() {
       if (Number.isInteger(settings.retention_days) && settings.retention_days > 0) state.retentionDays = settings.retention_days;
       state.sessionSchemes = settings.session_link_schemes || [];
       state.webPush = settings.web_push === true;
+      state.deleteNotes = settings.delete_notes === true;
     }
     $("#retention-message").textContent = `Recordings can be played on this device for ${state.retentionDays} days after they finish.`;
   } catch (_error) {

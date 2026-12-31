@@ -1,4 +1,6 @@
+import hashlib
 import os
+import sqlite3
 import uuid
 from dataclasses import replace
 from pathlib import Path
@@ -7,7 +9,13 @@ import pytest
 from aiohttp import FormData
 from aiohttp.test_utils import TestClient, TestServer
 
-from voice_note_intake.api import CONFIG_KEY, STORE_KEY, _upload, create_api
+from voice_note_intake.api import (
+    CONFIG_KEY,
+    PUBLISH_DELETION_KEY,
+    STORE_KEY,
+    _upload,
+    create_api,
+)
 from voice_note_intake.config import Config
 from voice_note_intake.spool import spool_stream
 from voice_note_intake import spool as spool_module
@@ -563,3 +571,207 @@ async def test_lists_captures_from_every_client_newest_first(config: Config):
         "preview": "w" * 240,
     }
     assert rejected == [400, 400, 400]
+
+
+@pytest.mark.asyncio
+async def test_search_finds_every_word_and_shows_where(config: Config):
+    store = JobStore(config.state_dir / "jobs.sqlite3")
+    transcript = config.state_dir / "heard.txt"
+    transcript.write_text("so " * 200 + "Buy a RAIN barrel.", encoding="utf-8")
+
+    def add(minute: int, **details) -> str:
+        request_id = str(uuid.uuid4())
+        at = f"2026-09-09T01:{minute:02}:00+00:00"
+        store.create_or_get(
+            Job(
+                request_id=request_id,
+                thread_id=request_id,
+                sha256="a" * 64,
+                original_filename="",
+                stored_filename="",
+                content_type="",
+                byte_count=0,
+                spool_path="",
+                created_at=at,
+                updated_at=at,
+                **details,
+            )
+        )
+        return request_id
+
+    spoken = add(0, transcript_path=str(transcript))
+    titled = add(1, form="typed", text="For the shed.", note_path="Captures/Rain barrel.md")
+    add(2, form="typed", text="A barrel of apples.")
+
+    async with TestClient(TestServer(create_api(config, store))) as client:
+        response = await client.get("/v1/jobs", params={"q": " barrel  rain ", "limit": 5})
+        found = (await response.json())["jobs"]
+        nothing = await (await client.get("/v1/jobs?q=pears")).json()
+
+    assert [job["request_id"] for job in found] == [titled, spoken]
+    assert found[0]["preview"] == "For the shed."
+    assert found[1]["preview"].startswith("…")
+    assert found[1]["preview"].endswith("Buy a RAIN barrel.")
+    assert nothing == {"jobs": []}
+
+
+def finished_capture(config: Config, store: JobStore, **details) -> Job:
+    """A recording that became a note, with every file it leaves behind."""
+    request_id = str(uuid.uuid4())
+    for folder in ("spool", "transcripts", "proposal-comments"):
+        (config.state_dir / folder).mkdir(parents=True, exist_ok=True, mode=0o700)
+    for folder in (config.archive_dir, config.vault_dir / "Captures"):
+        folder.mkdir(parents=True, exist_ok=True)
+    name = f"{request_id}.audio"
+    heard = config.state_dir / "transcripts" / f"{request_id}.txt"
+    for path in (config.state_dir / "spool" / name, config.archive_dir / name):
+        path.write_bytes(b"sound")
+    for path in (heard, heard.with_suffix(".clean.txt")):
+        path.write_text("Heard.", encoding="utf-8")
+    thread_id = details.pop("thread_id", request_id)
+    note = config.vault_dir / "Captures" / f"Note {request_id}.md"
+    note.write_text(
+        f'---\nrequest_id: "{request_id}"\nthread_id: "{thread_id}"\n'
+        'created_at: "2026-09-09T01:00:00+00:00"\n---\n\n# Note\n\n> Summary.\n',
+        encoding="utf-8",
+    )
+    job = Job(
+        request_id=request_id,
+        thread_id=thread_id,
+        sha256=hashlib.sha256(b"sound").hexdigest(),
+        original_filename="memo.m4a",
+        stored_filename=name,
+        content_type="audio/mp4",
+        byte_count=5,
+        spool_path=str(config.state_dir / "spool" / name),
+        archive_path=str(config.archive_dir / name),
+        transcript_path=str(heard),
+        note_path=f"Captures/{note.name}",
+        note_sha256="b" * 64,
+        **{"status": "completed", **details},
+    )
+    return store.create_or_get(job)[0]
+
+
+def traces(config: Config, request_id: str) -> list[str]:
+    """Files that carry the capture's ID in their name."""
+    roots = (config.state_dir, config.archive_dir, config.vault_dir)
+    return sorted(
+        path.relative_to(root).parent.as_posix() + "/" + path.name.replace(request_id, "")
+        for root in roots
+        for path in root.rglob(f"*{request_id}*")
+    )
+
+
+@pytest.fixture
+def deletion_config(config: Config) -> Config:
+    config.vault_dir.mkdir()
+    return replace(
+        config, inbox=Path("Captures"), threads=Path("Threads"), require_nfs_mount=False
+    )
+
+
+@pytest.mark.asyncio
+async def test_delete_removes_the_capture_and_keeps_its_note(deletion_config: Config):
+    config = deletion_config
+    store = JobStore(config.state_dir / "jobs.sqlite3")
+    job = finished_capture(config, store)
+    other = finished_capture(config, store)
+    for request_id in (job.request_id, other.request_id):
+        (proposal,) = store.create_proposals(
+            request_id, [{"kind": "research_note", "reason": "Why", "content": "What"}]
+        )
+        audio = config.state_dir / "proposal-comments" / f"{request_id}.audio"
+        audio.write_bytes(b"spoken")
+        store.decide_proposal(
+            proposal["proposal_id"],
+            "skipped",
+            comment="No.",
+            comment_type="spoken",
+            audio_path=str(audio),
+        )
+    before = traces(config, other.request_id)
+
+    async with TestClient(TestServer(create_api(config, store))) as client:
+        response = await client.delete(f"/v1/jobs/{job.request_id}")
+        assert (response.status, await response.json()) == (200, {"note_deleted": False})
+        assert (await client.delete(f"/v1/jobs/{job.request_id}")).status == 404
+        assert (await client.delete("/v1/jobs/nope")).status == 400
+        # Without a sync that publishes deletions, the note cannot go.
+        refused = await client.delete(f"/v1/jobs/{other.request_id}?note=true")
+        assert refused.status == 409
+
+    assert traces(config, job.request_id) == ["Captures/Note .md"]
+    assert traces(config, other.request_id) == before
+    assert len(before) == 6
+    assert [item.request_id for item in store.list_jobs()] == [other.request_id]
+    with sqlite3.connect(store.path) as db:
+        for table in ("proposals", "proposal_comments"):
+            assert db.execute(f"SELECT COUNT(*) FROM {table}").fetchone() == (1,)
+
+
+@pytest.mark.asyncio
+async def test_delete_can_take_the_note_and_its_thread_line(deletion_config: Config):
+    config = deletion_config
+    store = JobStore(config.state_dir / "jobs.sqlite3")
+    thread_id = str(uuid.uuid4())
+    first = finished_capture(config, store, thread_id=thread_id)
+    second = finished_capture(config, store, thread_id=thread_id)
+    index = config.vault_dir / "Threads" / f"{thread_id}.md"
+    published = []
+    app = create_api(config, store)
+    app[PUBLISH_DELETION_KEY] = lambda: published.append(True)
+
+    async with TestClient(TestServer(app)) as client:
+        response = await client.delete(f"/v1/jobs/{first.request_id}?note=true")
+        assert await response.json() == {"note_deleted": True}
+        assert traces(config, first.request_id) == []
+        assert second.request_id in index.read_text(encoding="utf-8")
+        assert first.request_id not in index.read_text(encoding="utf-8")
+
+        # A note the owner already removed is no obstacle.
+        (config.vault_dir / second.note_path).unlink()
+        response = await client.delete(f"/v1/jobs/{second.request_id}?note=true")
+        assert await response.json() == {"note_deleted": False}
+    assert published == [True]
+
+    third = finished_capture(config, store, thread_id=thread_id)
+    async with TestClient(TestServer(app)) as client:
+        await client.delete(f"/v1/jobs/{third.request_id}?note=true")
+    assert not index.exists()
+
+
+@pytest.mark.asyncio
+async def test_delete_waits_for_work_and_survives_a_missing_archive(
+    deletion_config: Config, monkeypatch
+):
+    config = deletion_config
+    store = JobStore(config.state_dir / "jobs.sqlite3")
+    working = finished_capture(config, store, status="formatting")
+    proposing = finished_capture(config, store)
+    assert store.claim_proposer_run(proposing.request_id)
+    stranded = finished_capture(config, store)
+    assert store.claim_proposer_run(stranded.request_id)
+    with sqlite3.connect(store.path) as db:
+        db.execute(
+            "UPDATE proposer_runs SET updated_at = '2026-01-01' WHERE request_id = ?",
+            (stranded.request_id,),
+        )
+
+    async with TestClient(TestServer(create_api(config, store))) as client:
+        for job in (working, proposing):
+            before = traces(config, job.request_id)
+            assert (await client.delete(f"/v1/jobs/{job.request_id}")).status == 409
+            assert traces(config, job.request_id) == before
+
+        before = traces(config, stranded.request_id)
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                "voice_note_intake.api.archive_available", lambda *_: (False, {})
+            )
+            response = await client.delete(f"/v1/jobs/{stranded.request_id}")
+            assert response.status == 503
+        assert traces(config, stranded.request_id) == before
+        assert store.get(stranded.request_id) is not None
+        # A restart cut its proposer off long ago, so nothing is in the way now.
+        assert (await client.delete(f"/v1/jobs/{stranded.request_id}")).status == 200

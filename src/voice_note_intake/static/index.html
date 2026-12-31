@@ -62,7 +62,11 @@
 
     <main id="view-history" class="view history" hidden>
       <h1 id="history-heading" class="huge" tabindex="-1">History</h1>
-      <div class="tabs" role="group" aria-label="Show">
+      <div class="search">
+        <input id="history-search" type="search" placeholder="Search" aria-label="Search history" autocomplete="off" enterkeyhint="search">
+        <button id="clear-search" class="icon-button" type="button" aria-label="Clear search" hidden></button>
+      </div>
+      <div id="history-tabs" class="tabs" role="group" aria-label="Show">
         <button type="button" data-tab="you">Needs you</button>
         <button type="button" data-tab="work">Working<span id="working-count"></span></button>
         <button type="button" data-tab="done">Done</button>
@@ -82,9 +86,10 @@
     </main>
 
     <main id="view-note" class="view note" hidden>
-      <div class="bar back"><a class="icon-button" href="/history" aria-label="Back to history"></a><h1 id="note-heading" tabindex="-1"></h1></div>
+      <div class="bar back"><a class="icon-button" href="/history" aria-label="Back to history"></a><h1 id="note-heading" tabindex="-1"></h1><button id="delete-capture" class="text-button" type="button" hidden>Delete</button></div>
       <ol id="note-steps" class="scroll steps"></ol>
       <a id="next-proposal" class="key" hidden>Next proposal</a>
+      <div id="note-delete" class="dock" hidden></div>
     </main>
 
     <div id="view-proposal" class="view proposal" hidden></div>

@@ -221,6 +221,31 @@ class InboxWriter:
         finally:
             os.close(inbox_fd)
 
+    def delete_note(self, job: Job) -> bool:
+        """Remove the job's note, edits included, and its line in the thread index.
+
+        False when the note is already gone or belongs to another capture.
+        """
+        if self.current_note_sha256(job) is None:
+            return False
+        _inbox, inbox_fd = self._inbox(open_fd=True)
+        try:
+            lock_fd = os.open(
+                ".write.lock",
+                os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW,
+                0o600,
+                dir_fd=inbox_fd,
+            )
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_EX)
+                self._unlink(inbox_fd, Path(job.note_path).name)
+                self._update_thread_index(job.thread_id, inbox_fd)
+            finally:
+                os.close(lock_fd)
+        finally:
+            os.close(inbox_fd)
+        return True
+
     def update_proposal_section(
         self, job: Job, proposals: list[dict], proposal_base_url: str
     ) -> tuple[str, bool]:
@@ -492,6 +517,9 @@ class InboxWriter:
                 ).as_posix()
                 line = f"- {created[1]} — [[{link}]] — {clean_summary} <!-- {request[1]} -->"
                 entries.append((created[1], request[1], line))
+            if not entries:
+                self._unlink(directory_fd, name)
+                return
             encoded = (
                 f'---\nthread_id: "{thread_id}"\ntags: ["voice-thread"]\n---\n\n'
                 "# Voice Thread\n\n## Notes\n\n"

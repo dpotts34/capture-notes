@@ -1252,3 +1252,122 @@ async def test_history_lists_captures_sent_without_the_app(available_config):
                     assert await page.locator("#history-list li").count() == 3
         finally:
             await browser.close()
+
+
+@pytest.mark.asyncio
+async def test_history_can_be_searched_and_captures_deleted(available_config):
+    from voice_note_intake.main import create_app
+
+    async with async_playwright() as playwright:
+        if not Path(playwright.chromium.executable_path).is_file():
+            pytest.skip("Playwright Chromium is not installed")
+        browser = await playwright.chromium.launch()
+        try:
+            remote = await fake_services()
+            async with TestServer(remote) as fake_server:
+                app = create_app(
+                    replace(
+                        available_config,
+                        asr_url=str(fake_server.make_url("/asr")),
+                        llm_url=str(fake_server.make_url("/llm")),
+                        ntfy_url=str(fake_server.make_url("/ntfy")),
+                    )
+                )
+                async with TestServer(app) as server:
+                    inbox = available_config.vault_dir / available_config.inbox
+
+                    async def post(text):
+                        form = FormData()
+                        form.add_field("text", text.encode(), filename="typed.txt")
+                        async with ClientSession() as session:
+                            url = server.make_url("/v1/voice-notes")
+                            async with session.post(url, data=form) as response:
+                                assert response.status == 202
+
+                    await post("Many words first. " * 30 + "Then a rain barrel.")
+                    await post("Return the library books.")
+                    context = await browser.new_context(
+                        viewport={"width": 390, "height": 844}
+                    )
+                    page = await context.new_page()
+                    await page.goto(str(server.make_url("/")))
+                    await send_typed(page, "Water the barrel on this phone.")
+                    await page.get_by_role("link", name="Note written: ").wait_for(
+                        timeout=30000
+                    )
+                    await show_all(page)
+                    rows = page.locator("#history-list li")
+                    await page.wait_for_function(
+                        "document.querySelectorAll('#history-list li').length === 3"
+                    )
+                    for text in ("Many words first.", "Return the library books."):
+                        await row(page, text).get_by_text("Note written").wait_for(
+                            timeout=30000
+                        )
+
+                    # Search reaches text beyond the preview, and shows where it is.
+                    field = page.get_by_label("Search history")
+                    await field.fill("barrel")
+                    await row(page, "Then a rain barrel.").wait_for()
+                    await row(page, "Water the barrel").wait_for()
+                    assert await rows.count() == 2
+                    assert not await page.locator("#history-tabs").is_visible()
+                    await field.fill("barrel pears")
+                    await page.get_by_text("Nothing found for “barrel pears”.").wait_for()
+                    await field.fill("rain barrel")
+                    await row(page, "Then a rain barrel.").get_by_role("link").click()
+
+                    # Changing one's mind changes nothing.
+                    delete = page.locator("#delete-capture")
+                    dock = page.locator("#note-delete")
+                    await delete.click()
+                    await dock.get_by_role("button", name="Cancel").click()
+                    assert not await dock.is_visible()
+                    assert await page.locator("#tabs").is_visible()
+
+                    # Deleting it leads back to the search, now without it.
+                    def notes():
+                        return len(list(inbox.glob("*.md")))
+
+                    kept = notes()
+                    assert kept == 3
+                    await delete.click()
+                    await dock.get_by_role("button", name="Delete").click()
+                    await page.get_by_text("Nothing found for “rain barrel”.").wait_for()
+                    assert notes() == kept
+                    await page.get_by_role("button", name="Clear search").click()
+                    await page.wait_for_function(
+                        "document.querySelectorAll('#history-list li').length === 2"
+                    )
+
+                    # This device's own copy goes too, and here the note as well.
+                    await row(page, "Water the barrel").get_by_role("link").click()
+                    await delete.click()
+                    await dock.get_by_label("Also delete the note").check()
+                    await page.route("**/v1/jobs/*", lambda route: route.abort())
+                    await dock.get_by_role("button", name="Delete").click()
+                    await dock.get_by_text("Could not reach the server.").wait_for()
+                    await page.unroute("**/v1/jobs/*")
+                    await dock.get_by_role("button", name="Delete").click()
+                    await page.locator("#view-history").wait_for()
+                    assert notes() == kept - 1
+                    assert await page.evaluate(WITH_STORE, "store.count()") == 0
+                    await page.reload()
+                    await page.locator("[data-tab=all]").click()
+                    await row(page, "Return the library books.").wait_for()
+                    assert await rows.count() == 1
+
+                    # One that was never sent is only on this device.
+                    await context.route(
+                        "**/v1/voice-notes", lambda route: route.abort()
+                    )
+                    await page.locator("[data-nav=capture]").click()
+                    await send_typed(page, "Never sent.")
+                    await show_all(page)
+                    await row(page, "Never sent.").get_by_role("link").click()
+                    await delete.click()
+                    await dock.get_by_role("button", name="Delete").click()
+                    await page.locator("#view-history").wait_for()
+                    assert await page.evaluate(WITH_STORE, "store.count()") == 0
+        finally:
+            await browser.close()
